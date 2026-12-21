@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.env
+.env.*
+cache/
+logs/
+inputs/
+results/
+Results/
+A_Factors/
+*.xlsx
+*.zip
+*.log

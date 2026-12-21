@@ -1,0 +1,495 @@
+"""Factors — reproducible US equity cross-sectional research engine."""
+from __future__ import annotations
+
+import base64
+import csv
+import html
+import io
+import itertools
+import json
+import math
+import re
+import time
+import threading
+from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
+import xml.etree.ElementTree as ET
+from datetime import date, datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import matplotlib
+matplotlib.use('Agg')
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import requests
+import yfinance as yf
+from openpyxl import Workbook, load_workbook
+from openpyxl.styles import Alignment, Font, PatternFill
+from openpyxl.utils import get_column_letter
+
+VERSION = '0.2.0'
+ROOT = Path(__file__).resolve().parent
+RESULTS = ROOT / 'results'
+CACHE = ROOT / 'cache'
+NY = ZoneInfo('America/New_York')
+KST = timezone(timedelta(hours=9))
+COLUMNS = ['No','Ticker','Company','Sector','Industry','Country','Market Cap','P/E','Price','Change','Volume','Perf Week','Perf Month','Perf Quart','Perf Half','Perf Year','Perf YTD','ROE','ROI','Gross Margin','Oper Margin','Profit Margin','EPS','Forward P/E','PEG','P/B','Debt/Equity','Current Ratio','Revenue','Net Income','Dividend Yield','Beta','52W High','52W Low','FCF','Shares Outstanding']
+FACTORS = [c for c in COLUMNS[6:] if c != 'Change']
+PERCENT = {'Change','Perf Week','Perf Month','Perf Quart','Perf Half','Perf Year','Perf YTD','ROE','ROI','Gross Margin','Oper Margin','Profit Margin','Dividend Yield'}
+BIG = {'Market Cap','Volume','Revenue','Net Income','FCF','Shares Outstanding'}
+SOURCE_URLS = ['https://www.nasdaqtrader.com/dynamic/SymDir/nasdaqlisted.txt','https://www.nasdaqtrader.com/dynamic/SymDir/otherlisted.txt']
+INDEXES = {'Dow Jones':'^DJI','S&P 500':'^GSPC','Nasdaq Composite':'^IXIC','Russell 2000':'^RUT'}
+INFO_KEYS = {'ROE':'returnOnEquity','ROI':'returnOnAssets','Gross Margin':'grossMargins','Oper Margin':'operatingMargins','Profit Margin':'profitMargins','EPS':'trailingEps','PEG':'trailingPegRatio','P/B':'priceToBook','Debt/Equity':'debtToEquity','Current Ratio':'currentRatio','Revenue':'totalRevenue','Net Income':'netIncomeToCommon','Beta':'beta','FCF':'freeCashflow','Shares Outstanding':'sharesOutstanding'}
+DEFINITIONS = {'Price':'Completed regular-session close (USD), Yahoo split-adjusted price series, no dividend adjustment','Change':'Target session close / previous trading session close - 1','Volume':'Target-session volume, shares','Perf Week':'Latest close / close 5 prior trading sessions - 1','Perf Month':'21 prior sessions','Perf Quart':'63 prior sessions','Perf Half':'126 prior sessions','Perf Year':'252 prior sessions','Perf YTD':'Latest close / last close of previous calendar year - 1','ROI':'ROA proxy (Yahoo returnOnAssets), not ROIC; explicitly labeled proxy','ROE':'Yahoo returnOnEquity, decimal','Beta':'Yahoo reported beta (provider definition); no substitute estimation','Dividend Yield':'Trailing 365-day cash distributions per share / target close, decimal; zero only if history contains dividend field and complete 365-day coverage','Market Cap':'Target close × provider current shares outstanding; timing approximation','P/E':'Target close / positive trailing EPS','Forward P/E':'Target close / positive forward EPS','P/B':'Target close / positive current book value per share when available; else Yahoo priceToBook','PEG':'Yahoo trailingPegRatio, latest snapshot','Debt/Equity':'Yahoo reported percentage points, e.g. 49.73 = 49.73%','52W High':'Highest daily High in last 365 calendar days','52W Low':'Lowest daily Low in last 365 calendar days','Revenue':'Latest vendor trailing revenue, USD if financial currency USD','Net Income':'Latest vendor net income to common, USD if financial currency USD','FCF':'Latest vendor free cash flow, USD if financial currency USD','Shares Outstanding':'Current vendor snapshot, shares; timing approximation'}
+
+def now_iso(): return datetime.now(timezone.utc).isoformat(timespec='seconds')
+def esc(v): return html.escape(str(v if v is not None else ''), quote=True)
+def number(v):
+    if v is None or isinstance(v, bool): return None
+    try:
+        f=float(v)
+        return f if math.isfinite(f) else None
+    except (ValueError,TypeError): return None
+
+def parse_num(v):
+    if isinstance(v,str):
+        s=v.strip().replace(',','').replace('$','')
+        if not s or s in {'-','—','N/A','nan','None'}: return None
+        m=re.fullmatch(r'([-+]?[0-9.]+)\s*([KMBT%])?',s,re.I)
+        if m:
+            n=number(m[1]); return None if n is None else n*{'K':1e3,'M':1e6,'B':1e9,'T':1e12,'%':0.01,'':1}.get((m[2] or '').upper(),1)
+    return number(v)
+
+def atomic_json(path,value):
+    path.parent.mkdir(parents=True,exist_ok=True)
+    temp=path.with_suffix('.tmp')
+    temp.write_text(json.dumps(value,ensure_ascii=False,allow_nan=False,default=str),encoding='utf-8')
+    temp.replace(path)
+
+def read_json(path,default=None):
+    if not path.exists(): return default
+    return json.loads(path.read_text(encoding='utf-8'))
+
+def http_get(url,params=None):
+    r=requests.get(url,params=params,headers={'User-Agent':'Factors/0.1 US equity research (personal use)'},timeout=(10,25)); r.raise_for_status(); return r
+
+def refresh_universe(log=print):
+    rows={}; counts={}; timestamps={}
+    for src in SOURCE_URLS:
+        raw=http_get(src).text
+        if 'Security Name' not in raw or 'Test Issue' not in raw or 'File Creation Time' not in raw:
+            raise RuntimeError('Unexpected listing file: '+src)
+        rows_in=list(csv.DictReader(io.StringIO(raw),delimiter='|'))
+        count=0
+        timestamps[src]=next((line for line in raw.splitlines() if line.startswith('File Creation Time')), '')
+        for r in rows_in:
+            ticker=(r.get('Symbol') or r.get('ACT Symbol') or '').strip()
+            name=(r.get('Security Name') or '').strip()
+            if not ticker or not name or ticker.startswith('File Creation Time') or r.get('Test Issue')!='N': continue
+            if r.get('ETF')=='Y' or r.get('NextShares')=='Y': continue
+            if not re.fullmatch(r'[A-Z0-9]+(?:[.-][A-Z0-9]+)?',ticker): continue
+            # Exclude non-common equity classes and packaged securities; allow REITs, ADRs and ordinary SPAC shares.
+            if re.search(r'\b(warrants?|rights|preferred (?:stock|shares)|preference shares|depositary shares each representing.*preferred|debentures?|senior notes?|exchange.traded notes?|bonds?)\b',name,re.I): continue
+            if re.search(r'(?: - |, |\s)(?:units?)(?:$|[,;]|\s+consisting)',name,re.I): continue
+            if re.search(r'\b(?:closed.end fund|exchange.traded fund|money market fund)\b',name,re.I): continue
+            symbol=ticker.replace('.','-')
+            rows[ticker]={'Ticker':ticker,'Yahoo Symbol':symbol,'Company':name,'Exchange':r.get('Exchange') or 'NASDAQ','Listing Source':src}
+            count+=1
+        counts[src]=count
+        log(f'Listing: {src.split("/")[-1]} / {count:,} eligible')
+    if len(rows)<1000: raise RuntimeError(f'Listing count {len(rows)} is implausible; refusing partial refresh.')
+    payload={'retrieved_at':now_iso(),'sources':timestamps,'counts':counts,'rows':sorted(rows.values(),key=lambda x:x['Ticker'])}
+    atomic_json(CACHE/'latest_universe.json',payload)
+    return payload
+
+def history(symbol,start,end):
+    h=yf.Ticker(symbol).history(start=str(start),end=str(end),interval='1d',auto_adjust=False,actions=True,prepost=False,timeout=18,raise_errors=True)
+    if h.empty or 'Close' not in h: raise RuntimeError(f'{symbol}: empty price history')
+    h=h.copy(); h.index=pd.Index([x.date() for x in h.index]); h=h[~h.index.duplicated(keep='last')].sort_index(); return h
+
+def latest_session():
+    now=datetime.now(NY); today=now.date(); h=history('SPY',today-timedelta(days=15),today+timedelta(days=1))
+    # Conservatively wait beyond the usual US regular close. Holidays follow observed bars.
+    eligible=[d for d in h.index if d<today or (d==today and (now.hour,now.minute)>=(16,15))]
+    if not eligible: raise RuntimeError('No completed US trading session confirmed.')
+    return max(eligible)
+
+def close_history(h,target):
+    h=h.loc[h.index<=target]; close=h['Close'].dropna(); close=close[close>0]
+    if len(close)<2 or close.index[-1]!=target: raise RuntimeError('No target-session bar or previous close')
+    c=float(close.iloc[-1]); result={'Price':c,'Change':c/float(close.iloc[-2])-1}
+    result['Volume']=number(h.loc[target,'Volume']) if 'Volume' in h else None
+    for name,offset in [('Perf Week',5),('Perf Month',21),('Perf Quart',63),('Perf Half',126),('Perf Year',252)]:
+        result[name]=float(c/close.iloc[-offset-1]-1) if len(close)>offset else None
+    old=close.loc[close.index<date(target.year,1,1)]; result['Perf YTD']=float(c/old.iloc[-1]-1) if len(old) else None
+    window=h.loc[h.index>target-timedelta(days=365)]
+    result['52W High']=number(window['High'].max()) if 'High' in window else None
+    result['52W Low']=number(window['Low'].min()) if 'Low' in window else None
+    result['Dividend Yield']=number(window['Dividends'].sum()/c) if 'Dividends' in window and h.index[0]<=target-timedelta(days=365) else None
+    return result
+
+def fundamentals(info,price):
+    result={c:number(info.get(k)) for c,k in INFO_KEYS.items()}
+    # Avoid silently mixing financial currencies with USD prices/absolute financial factors.
+    if info.get('financialCurrency') not in ('USD',None):
+        for c in ('Revenue','Net Income','FCF'): result[c]=None
+    for c,k in [('Sector','sector'),('Industry','industry'),('Country','country')]: result[c]=info.get(k) or None
+    if result['Country'] in ('United States','United States of America'): result['Country']='USA'
+    p=price; shares=result['Shares Outstanding']; eps=result['EPS']; feps=number(info.get('forwardEps')); book=number(info.get('bookValue'))
+    # EPS/book value in non-USD financial currency can be incomparable with USD share price.
+    if info.get('currency') not in ('USD',None) or info.get('financialCurrency') not in ('USD',None): eps=feps=book=None; result['EPS']=None
+    result['Market Cap']=p*shares if p is not None and shares is not None and shares>0 else None
+    result['P/E']=p/eps if p is not None and eps is not None and eps>0 else None
+    result['Forward P/E']=p/feps if p is not None and feps is not None and feps>0 else None
+    if p is not None and book is not None and book>0: result['P/B']=p/book
+    return result
+
+def rate_error(e): return any(t in str(e).lower() for t in ('429','rate limit','too many requests','ratelimit'))
+def connection_error(e): return any(t in str(e).lower() for t in ('dns','resolve host','connection','timed out','timeout','401','403','unauthorized','forbidden','502','503','504','ssl','certificate'))
+
+def select_universe(rows,limit):
+    """Zero means all; a positive integer requests the first N frozen listing rows."""
+    if isinstance(limit,bool) or not isinstance(limit,int) or limit<0:
+        raise ValueError('Collection count must be a positive integer, or 0 for all.')
+    return rows[:limit] if limit else rows
+
+def log_fields(item,index,total,log,status):
+    def display(k):
+        v=item.get(k)
+        if v is None or (isinstance(v,(float,np.floating)) and not math.isfinite(v)): return 'MISSING'
+        if k in PERCENT and isinstance(v,(int,float,np.number)): return f'{v:.6%}'
+        if isinstance(v,(int,float,np.number)): return f'{v:,.8g}'
+        return str(v).replace('\r',' ').replace('\n',' ')
+    cols=COLUMNS[1:]; vals=[(k,display(k)) for k in cols]; filled=sum(v!='MISSING' for _,v in vals)
+    ticker=item.get('Ticker','?'); log(f'[{index}/{total}] {ticker} | {status} | {filled}/35 fields | price_ok={bool(item.get("price_ok"))} | fund_ok={bool(item.get("fund_ok"))}')
+    for j in range(0,len(vals),7): log(f'[{ticker}] '+' | '.join(f'{k}={v}' for k,v in vals[j:j+7]))
+    if item.get('Errors'): log(f'[{ticker}] ERROR: '+'; '.join(item['Errors']))
+
+def resolve_collection_session(requested,actual,today,log=print):
+    if requested is None or requested==actual:
+        return actual
+    if requested>today:
+        raise ValueError(f'Future date {requested} cannot be collected. Latest completed US session: {actual}.')
+    if requested>actual:
+        log(f'NOTICE: Requested date {requested} has no completed US session yet; using {actual}.')
+        return actual
+    raise ValueError(f'Historical date {requested} requires an archived workbook. Latest completed US session: {actual}. Current fundamentals must not be backdated.')
+
+def collect(target=None,limit=0,delay=1.0,log=print,progress=lambda *a:None,stop=lambda:False,refresh=True,workers=1):
+    select_universe([],limit)
+    if isinstance(workers,bool) or not isinstance(workers,int) or not 1<=workers<=4: raise ValueError('Workers must be 1–4.')
+    started=time.monotonic()
+    if not math.isfinite(float(delay)) or float(delay)<.2: raise ValueError('Request delay must be at least 0.2 seconds.')
+    log(f'Collection request: {"ALL" if limit==0 else limit} | delay={float(delay):g}s | date={target or "latest completed US session"}')
+    requested=target
+    actual=latest_session()
+    target=resolve_collection_session(requested,actual,datetime.now(KST).date(),log)
+    log(f'Confirmed trading session: {target}')
+    session=CACHE/target.isoformat(); session.mkdir(parents=True,exist_ok=True)
+    uvpath=session/'universe.json'
+    if uvpath.exists():
+        universe=read_json(uvpath); log('Resume: using frozen universe for this market session.')
+    else:
+        universe=refresh_universe(log) if refresh else read_json(CACHE/'latest_universe.json')
+        if not universe: raise RuntimeError('No listing snapshot')
+        atomic_json(uvpath,universe)
+    rows=universe['rows']; selected=select_universe(rows,limit)
+    total=len(selected); db=session/'checkpoint.jsonl'; states={}
+    log(f'Universe: {len(rows):,} | selected: {total:,} | requested: {"ALL" if limit==0 else limit} | checkpoint: {db}')
+    if limit and total<limit: log('WARNING: requested count exceeds available listing count; using all available rows.')
+    if limit: log('Selected tickers: '+', '.join(x['Ticker'] for x in selected))
+    if db.exists():
+        with db.open(encoding='utf-8') as f:
+            for line in f:
+                try: item=json.loads(line); states[item['Ticker']]=item
+                except (ValueError,KeyError): log('Skipped incomplete checkpoint record')
+    # One bounded pool and global request gate; never retry a rate-limited job endlessly.
+    state_lock=threading.Lock(); gate=threading.Lock(); halt=threading.Event(); next_request=0.0
+    paused_reason=''; consecutive=0; cached=0; processed=0; request_count=0
+    def paused(): return halt.is_set() or stop()
+    class Paused(Exception): pass
+    def request(fn):
+        nonlocal next_request,request_count
+        with gate:
+            while time.monotonic()<next_request:
+                if paused(): raise Paused()
+                time.sleep(min(.05,max(0,next_request-time.monotonic())))
+            if paused(): raise Paused()
+            next_request=time.monotonic()+float(delay); request_count+=1
+        return fn()
+    def save(item):
+        with state_lock:
+            states[item['Ticker']]=dict(item)
+            with db.open('a',encoding='utf-8') as f:
+                f.write(json.dumps(item,ensure_ascii=False,allow_nan=False,default=str)+'\n'); f.flush()
+    def collect_one(i,listing):
+        ticker=listing['Ticker']
+        with state_lock: prior=dict(states.get(ticker,{}))
+        if prior.get('price_ok') and prior.get('fund_ok'): return i,prior,'CACHED',None
+        item=dict(prior); item.update(listing); item['Target Date']=str(target); item['Errors']=[]; phase='price'
+        try:
+            if not item.get('price_ok'):
+                h=request(lambda:history(listing['Yahoo Symbol'],target-timedelta(days=410),target+timedelta(days=1)))
+                item.update(close_history(h,target)); item['price_ok']=True; item['Price fetched at']=now_iso(); item['Price source']='Yahoo Finance'; save(item)
+            if not item.get('fund_ok'):
+                phase='fundamentals'
+                info=request(lambda:yf.Ticker(listing['Yahoo Symbol']).get_info())
+                if not isinstance(info,dict) or not info or not any(k in info for k in ('sector','quoteType','marketCap','shortName','longName')): raise RuntimeError('Fundamental response empty or invalid')
+                item.update(fundamentals(info,item.get('Price'))); item['Company']=info.get('longName') or info.get('shortName') or item['Company']; item['Quote Type']=info.get('quoteType'); item['Financial currency']=info.get('financialCurrency'); item['fund_ok']=True; item['Fundamental fetched at']=now_iso(); item['Fundamental source']='Yahoo Finance'; save(item)
+            return i,item,'OK',None
+        except Paused:
+            return i,item,'PAUSED',None
+        except Exception as exc:
+            if rate_error(exc): halt.set()
+            item['Errors']=[f'{phase}: {exc}'[:350]]; item['Last attempted at']=now_iso(); save(item)
+            return i,item,'INCOMPLETE',exc
+    log(f'Collection pool: {workers} worker(s) | global minimum request interval {delay:g}s')
+    queue=iter(enumerate(selected,1)); pending={}
+    def fill(pool):
+        while len(pending)<workers and not paused():
+            try: i,listing=next(queue)
+            except StopIteration: break
+            pending[pool.submit(collect_one,i,listing)]=listing['Ticker']
+    with ThreadPoolExecutor(max_workers=workers,thread_name_prefix='factors') as pool:
+        fill(pool)
+        while pending:
+            done,_=wait(pending,return_when=FIRST_COMPLETED)
+            for f in done:
+                ticker=pending.pop(f); i,item,status,exc=f.result()
+                if status=='CACHED': cached+=1
+                if status!='PAUSED': processed+=1
+                if exc:
+                    log(f'[{ticker}] ERROR {type(exc).__name__}: {exc}')
+                    consecutive=consecutive+1 if connection_error(exc) else 0
+                    if rate_error(exc): paused_reason='Yahoo rate limit — checkpoint saved; resume later'; halt.set()
+                    elif consecutive>=5 and not paused_reason: paused_reason='5 consecutive network/provider failures — checkpoint saved; resume later'; halt.set()
+                elif status=='OK': consecutive=0
+                log_fields(item,i,total,log,status)
+                progress(processed,total,ticker,status.lower())
+            fill(pool)
+    if stop() and not paused_reason: paused_reason='User paused'
+    if paused_reason: log(paused_reason)
+    output=[]
+    for listing in selected:
+        state=states.get(listing['Ticker'],listing); output.append(dict(state))
+    meta={'mode':'live' if not limit else 'limited test','session':str(target),'requested_session':str(requested) if requested else 'latest completed session','universe_count':len(rows),'selected_count':total,'requested_count':limit if limit else 'ALL','universe_retrieved_at':universe['retrieved_at'],'listing_sources':universe['sources'],'price_ok':sum(bool(x.get('price_ok')) for x in output),'fund_ok':sum(bool(x.get('fund_ok')) for x in output),'paused_reason':paused_reason,'workers':workers,'request_interval_seconds':delay,'provider_calls':request_count,'cache_hits':cached,'elapsed_seconds':round(time.monotonic()-started,3),'collection_completed_at':datetime.now(timezone.utc).isoformat(timespec='microseconds'),'created_at':now_iso(),'source':'Nasdaq Trader symbol directories + Yahoo Finance (yfinance); latest snapshot; research use','complete':not paused_reason and all(x.get('price_ok') and x.get('fund_ok') for x in output)}
+    log(f'Collection summary: requested={meta["requested_count"]} | selected={total} | price={meta["price_ok"]}/{total} | fundamentals={meta["fund_ok"]}/{total} | complete={meta["complete"]} | {paused_reason or "finished"}')
+    return pd.DataFrame(output),meta
+
+def load_excel(path,target=None):
+    with pd.ExcelFile(path) as book:
+        raw=pd.read_excel(book,sheet_name='Screener' if 'Screener' in book.sheet_names else 0,header=None,dtype=object)
+    idx=next((i for i,row in raw.head(40).iterrows() if 'Ticker' in list(row) and 'Change' in list(row)),None)
+    if idx is None: raise ValueError('No header row containing Ticker and Change in workbook.')
+    frame=raw.iloc[idx+1:].copy(); frame.columns=[str(v).strip() for v in raw.iloc[idx]]; frame=frame.loc[:,~frame.columns.duplicated()]; frame=frame.reindex(columns=COLUMNS)
+    frame=frame[frame['Ticker'].astype(str).str.fullmatch(r'[A-Za-z0-9][A-Za-z0-9.\-]*',na=False)&frame['Ticker'].notna()].copy()
+    frame=frame.drop_duplicates('Ticker',keep='first'); frame['Ticker']=frame['Ticker'].astype(str).str.upper()
+    for c in COLUMNS[6:]: frame[c]=frame[c].map(parse_num)
+    # Flag questionable percentage values, but do not guess a global scale correction.
+    bad=(frame['Dividend Yield'].abs()>1).fillna(False); flagged=int(bad.sum()); frame['Input Warning']=np.where(bad,'Dividend Yield >100%; excluded from analysis until verified','')
+    m=re.search(r'(?<!\d)(20\d{2})[-_]?([01]\d)[-_]?([0-3]\d)(?!\d)',path.name)
+    m2=re.search(r'(?<!\d)(\d{2})([01]\d)([0-3]\d)(?!\d)',path.name)
+    if target is None:
+        try: target=date(int(m[1]),int(m[2]),int(m[3])) if m else date(2000+int(m2[1]),int(m2[2]),int(m2[3])) if m2 else None
+        except ValueError: target=None
+    if target is None: raise ValueError('Imported workbook requires a verified session date.')
+    return frame,{'mode':'imported workbook','session':str(target),'universe_count':len(frame),'selected_count':len(frame),'universe_retrieved_at':'not verified; supplied workbook','price_ok':int(frame['Change'].notna().sum()),'fund_ok':'not verified','complete':False,'source':path.name,'collection_completed_at':datetime.now(timezone.utc).isoformat(timespec='microseconds'),'created_at':now_iso(),'paused_reason':'','import_dividend_flagged':flagged}
+
+def prep(frame):
+    df=frame.reindex(columns=COLUMNS).copy(); df['No']=range(1,len(df)+1)
+    for c in COLUMNS[6:]: df[c]=pd.to_numeric(df[c],errors='coerce').replace([np.inf,-np.inf],np.nan)
+    return df
+
+def analytic_frame(df,meta):
+    out=df.copy()
+    if meta.get('mode')=='imported workbook': out.loc[out['Dividend Yield'].abs()>1,'Dividend Yield']=np.nan
+    return out
+
+def sample(df,cols,trim):
+    d=df.loc[:,cols].dropna().copy(); before=len(d)
+    if trim and len(d):
+        bounds={c:(d[c].quantile(trim),d[c].quantile(1-trim)) for c in cols}; keep=np.ones(len(d),dtype=bool)
+        for c,(lo,hi) in bounds.items(): keep &= (d[c]>lo)&(d[c]<hi)
+        d=d.loc[keep]
+    return d,before
+
+def fit(df,features,trim,min_n=30):
+    d,before=sample(df,['Change',*features],trim); n=len(d)
+    if n<min_n: return None,d
+    X=d[features].to_numpy(dtype=float); y=d['Change'].to_numpy(dtype=float)
+    mean=X.mean(axis=0); sd=X.std(axis=0); sy=y.std()
+    if (sd<=0).any() or sy<=0: return None,d
+    z=(X-mean)/sd; design=np.column_stack((np.ones(n),z)); coef,_,rank,_=np.linalg.lstsq(design,y,rcond=None)
+    if rank!=len(features)+1: return None,d
+    predicted=design@coef; ss=((y-y.mean())**2).sum(); r2=1-((y-predicted)**2).sum()/ss
+    slopes=coef[1:]/sd; intercept=coef[0]-mean@slopes
+    out={'factors':features,'n':n,'before':before,'r2':float(max(0,min(1,r2))),'adjusted_r2':float(1-(1-r2)*(n-1)/(n-len(features)-1)),'intercept':float(intercept),'slopes':[float(k) for k in slopes]}
+    if len(features)==1: out['r']=float(np.corrcoef(X[:,0],y)[0,1])
+    else:
+        # Single-factor baselines on exactly the same sample, to avoid unequal-sample comparisons.
+        out['same_sample_best_single_r2']=float(max(np.corrcoef(X[:,i],y)[0,1]**2 for i in range(len(features))))
+        out['incremental_r2']=out['r2']-out['same_sample_best_single_r2']
+    return out,d
+
+def analyze(df,trim=.015,min_n=30,log=print):
+    single=[]; pairs=[]; samples={}
+    for name in FACTORS:
+        f,d=fit(df,[name],trim,min_n)
+        if f: single.append(f); samples[name]=d
+    for a,b in itertools.combinations(FACTORS,2):
+        f,_=fit(df,[a,b],trim,min_n)
+        if f: pairs.append(f)
+    single.sort(key=lambda f:f['r2'],reverse=True); pairs.sort(key=lambda f:f['r2'],reverse=True)
+    log(f'Analysis trim {trim:.1%} per tail | {len(single)}/{len(FACTORS)} factor fits | {len(pairs)}/{math.comb(len(FACTORS),2)} pairs')
+    return single,pairs,samples
+
+def image_data(fig):
+    buf=io.BytesIO(); fig.savefig(buf,format='png',dpi=110,bbox_inches='tight',facecolor=fig.get_facecolor()); plt.close(fig); return 'data:image/png;base64,'+base64.b64encode(buf.getvalue()).decode('ascii')
+
+def bar_chart(single):
+    if not single: return ''
+    s=sorted(single,key=lambda r:r['r']); fig,ax=plt.subplots(figsize=(10,max(5,len(s)*.25)),facecolor='white'); names=[x['factors'][0] for x in s]; values=[x['r'] for x in s]
+    ax.barh(names,values,color=['#2563eb' if v>=0 else '#dc2626' for v in values]); ax.axvline(0,color='#334155',lw=.9); ax.set_xlabel('Pearson correlation (r)'); ax.grid(axis='x',alpha=.2); ax.set_axisbelow(True); ax.spines[['top','right','left']].set_visible(False); fig.tight_layout(); return image_data(fig)
+
+def scatter_chart(f,d):
+    name=f['factors'][0]; x=d[name]; y=d['Change']*100; fig,ax=plt.subplots(figsize=(4.2,3),facecolor='white')
+    ax.scatter(x,y,s=6,alpha=.25,color='#2563eb',linewidths=0); xs=np.array([x.min(),x.max()]); ax.plot(xs,100*(f['intercept']+f['slopes'][0]*xs),color='#dc2626',lw=1.6); ax.set_xlabel(name); ax.set_ylabel('Change (%)'); ax.grid(alpha=.15); ax.tick_params(labelsize=8); ax.set_title(f'r={f["r"]:+.3f}  R²={f["r2"]:.2%}  n={f["n"]:,}',fontsize=10); fig.tight_layout(); return image_data(fig)
+
+def formula(f):
+    return 'Change = '+f'{f["intercept"]:.6g}'+''.join(f' {"+" if b>=0 else "−"} ({abs(b):.6g} × {a})' for a,b in zip(f['factors'],f['slopes']))
+
+CSS='''*{box-sizing:border-box}body{margin:0;background:#eef2f7;color:#172033;font:15px/1.65 system-ui,"Malgun Gothic",sans-serif}main{max-width:1350px;margin:28px auto;background:white;padding:35px;border-radius:12px}header{border-bottom:3px solid #224c81;padding-bottom:16px}h1{font-size:30px;margin:0}h2{margin:36px 0 12px;color:#173d72;border-left:5px solid #3369a9;padding-left:12px}h3{color:#274260}.muted{color:#687585}.note{background:#edf4fb;border-left:4px solid #467bb1;padding:14px;margin:18px 0}.warn{background:#fff4df;border-left-color:#d48929}.cards,.gallery{display:grid;grid-template-columns:repeat(auto-fit,minmax(235px,1fr));gap:12px}.card{border:1px solid #dbe3ec;border-radius:8px;padding:16px}.card img{width:100%;height:auto}.metric{font-size:24px;font-weight:700}table{border-collapse:collapse;width:100%;font-size:13px}td,th{padding:9px;border-bottom:1px solid #e1e8ef;text-align:right;white-space:nowrap}th{background:#f3f6fa;color:#42536a;position:sticky;top:0}td:first-child,th:first-child{text-align:left}td.code{text-align:left;white-space:normal;font-family:monospace}.scroll{overflow-x:auto}.pos{color:#1764a5}.neg{color:#c94043}img.chart{max-width:100%;height:auto;display:block;margin:auto}a{color:#2364a2}details{margin:15px 0}@media(max-width:600px){main{padding:15px;margin:0}.cards,.gallery{grid-template-columns:1fr}}'''
+
+def page(title,subtitle,body): return '<!doctype html><html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>'+esc(title)+'</title><style>'+CSS+'</style><main><header><div class="muted">FACTORS '+VERSION+'</div><h1>'+esc(title)+'</h1><div class="muted">'+esc(subtitle)+'</div></header>'+body+'</main></html>'
+def table(headers,rows): return '<div class="scroll"><table><thead><tr>'+''.join('<th>'+esc(h)+'</th>' for h in headers)+'</tr></thead><tbody>'+''.join('<tr>'+''.join('<td>'+str(v)+'</td>' for v in row)+'</tr>' for row in rows)+'</tbody></table></div>'
+def colored(n,fmt): return '<span class="'+('pos' if n>=0 else 'neg')+'">'+format(n,fmt)+'</span>'
+def single_table(s): return table(['Factor','Pearson r','R²','조정 R²','회귀식 (소수 수익률)','정제 전 n','분석 n'],[[esc(f['factors'][0]),colored(f['r'],'+.4f'),f'{f["r2"]:.2%}',f'{f["adjusted_r2"]:.2%}',esc(formula(f)),f'{f["before"]:,}',f'{f["n"]:,}'] for f in s])
+def pair_table(s): return table(['Factor pair','R²','조정 R²','동일표본 ΔR²','회귀식','분석 n'],[[esc(' + '.join(f['factors'])),f'{f["r2"]:.2%}',f'{f["adjusted_r2"]:.2%}',f'{f["incremental_r2"]:.2%}',esc(formula(f)),f'{f["n"]:,}'] for f in s])
+
+def report_meta(meta):
+    txt=f'기준 거래일 {meta["session"]} · 데이터: {meta["mode"]} · 전체 목록 {meta["universe_count"]:,} / 분석대상 {meta["selected_count"]:,} · 가격확보 {meta["price_ok"]:,} · 재무조회 {meta["fund_ok"]} · 생성 {meta["created_at"]}'
+    warning='' if meta.get('complete') else '<div class="note warn">전체 조회 완료로 검증되지 않았습니다. 부분 수집 또는 가져온 자료입니다. '+esc(meta.get('paused_reason',''))+'</div>'
+    if meta.get('mode')=='limited test': warning+='<div class="note warn">제한 수집 테스트: 전체 미국 시장을 대표하지 않습니다. 소표본의 상관관계 및 회귀는 검증 목적으로만 해석하세요.</div>'
+    if meta.get('import_dividend_flagged'): warning+=f'<div class="note warn">배당수익률 100% 초과 {meta["import_dividend_flagged"]:,}건은 가져온 자료에서 분석 제외. 원자료 값은 보존됩니다.</div>'
+    return '<p class="muted">'+esc(txt)+'</p>'+warning
+
+def corr_report(path,df,meta,clean,raw,trim,min_n):
+    s,p,samples=clean; rs,rp,_=raw; missing=[c for c in FACTORS if c not in {f['factors'][0] for f in s}]
+    body=report_meta(meta)+f'<div class="note">종속변수: 당일 Change. 정제: 각 완전표본에서 X와 Y 각각 양쪽 {trim:.1%} 분위수 및 경계 동일값 제거. 최소 표본 {min_n}. 상관은 인과·예측이 아니며, 동시점 가격·모멘텀은 당일 수익률과 기계적으로 겹칠 수 있습니다.</div>'
+    body+='<h2>전체 팩터 상관도</h2>'+(f'<img class="chart" src="{bar_chart(s)}" alt="Pearson correlation chart">' if s else '<p>충분한 표본 없음.</p>')+'<h2>Part 1. 개별 팩터 분석</h2>'+single_table(s)
+    if missing: body+='<div class="note warn">표본 부족/상수/공선성 등으로 분석하지 못한 팩터: '+esc(', '.join(missing))+'</div>'
+    body+='<h2>1:1 산점도 및 회귀선</h2><div class="gallery">'+''.join(f'<div class="card"><b>{esc(f["factors"][0])}</b><img loading="lazy" src="{scatter_chart(f,samples[f["factors"][0]])}" alt="{esc(f["factors"][0])} scatter"></div>' for f in s)+'</div>'
+    body+=f'<h2>Part 2. 2개 팩터 결합 — 상위 20 / {len(p)}</h2>'+pair_table(p[:20])+'<p class="muted">ΔR²는 동일 표본 내 가장 설명력 높은 단일 팩터 대비 추가 설명력입니다. 조합의 표본 수가 서로 다르므로 직접 비교에 주의해야 합니다. 406개 후보를 반복 검색하므로 표본내 최적 조합을 미래 전략으로 해석하지 마십시오.</p>'
+    body+='<h2>Part 3. 이상치 미제거 결과</h2>'+single_table(rs)+'<details><summary>2개 팩터 상위 20 (미제거)</summary>'+pair_table(rp[:20])+'</details>'
+    body+='<h2>데이터 확보율</h2>'+table(['항목','확보 수','확보율'],[[esc(c),f'{df[c].notna().sum():,}',f'{df[c].notna().mean():.1%}'] for c in COLUMNS[1:]])+'<p class="muted">출처: '+esc(meta['source'])+'</p>'
+    path.write_text(page('미국 주식 팩터 분석 시각화 백서',meta['session']+' · 단일 및 다중 회귀',body),encoding='utf-8')
+
+def market_info(target,log=print):
+    result=[]
+    for name,sym in INDEXES.items():
+        try:
+            h=history(sym,target-timedelta(days=12),target+timedelta(days=1)); r=close_history(h,target); result.append({'index':name,'symbol':sym,'price':r['Price'],'change':r['Change']})
+        except Exception as e: log(f'{name}: index unavailable ({str(e)[:100]})'); result.append({'index':name,'symbol':sym,'price':None,'change':None})
+    news=[]
+    try:
+        # News headlines, not unverifiable AI-generated explanations. Date-filter in NY time.
+        q=f'US stock market Nasdaq S&P 500 after:{target-timedelta(days=1)} before:{target+timedelta(days=2)}'
+        resp=http_get('https://news.google.com/rss/search',{'q':q,'hl':'en-US','gl':'US','ceid':'US:en'})
+        for item in ET.fromstring(resp.content).findall('./channel/item'):
+            title=item.findtext('title') or ''; link=item.findtext('link') or ''; source=item.findtext('source') or ''; pub=item.findtext('pubDate') or ''
+            try: published=parsedate_to_datetime(pub).astimezone(NY)
+            except Exception: continue
+            if published.date()!=target or not title or not link.startswith(('https://','http://')): continue
+            news.append({'title':title,'link':link,'source':source,'published':published.isoformat()})
+            if len(news)>=15: break
+    except Exception as e: log('News unavailable: '+str(e)[:150])
+    return result,news
+
+def daily_report(path,df,meta,clean,indices,news):
+    s,p,_=clean; d=df[df['Change'].notna()]; n=len(d); up=int((d.Change>0).sum()); down=int((d.Change<0).sum()); flat=n-up-down
+    body=report_meta(meta)+'<h2>Part 1. 미국 증시 마감</h2><div class="cards">'
+    for x in indices:
+        body+='<div class="card"><div class="muted">'+esc(x['index'])+'</div><div class="metric">'+(f'{x["price"]:,.2f}' if x.get('price') is not None else '미확보')+'</div>'+ (colored(x['change'],'+.2%') if x.get('change') is not None else '변동률 미확보')+'</div>'
+    body+='</div><div class="note">'+(f'확보된 {n:,}종목 기준 상승 {up:,}, 하락 {down:,}, 보합 {flat:,}. 동일가중 평균 {d.Change.mean():+.2%}, 중앙값 {d.Change.median():+.2%}.' if n else '유효한 당일 주가 데이터 없음.')+'</div>'
+    if n:
+        sector=d.dropna(subset=['Sector']).groupby('Sector')['Change'].agg(['count','mean','median']).sort_values('mean',ascending=False)
+        body+='<h3>섹터별 등락 (동일가중)</h3>'+table(['섹터','표본','평균','중앙값'],[[esc(k),f'{int(r["count"]):,}',colored(r['mean'],'+.2%'),colored(r['median'],'+.2%')] for k,r in sector.iterrows()])
+        for heading,sub in [('상승 상위',d.nlargest(10,'Change')),('하락 상위',d.nsmallest(10,'Change'))]: body+='<h3>'+heading+'</h3>'+table(['Ticker','기업','섹터','당일 수익률'],[[esc(r.Ticker),esc(r.Company),esc(r.Sector),colored(r.Change,'+.2%')] for r in sub.itertuples()])
+    body+='<h3>당일 시장 관련 뉴스</h3>'
+    body+=(''.join('<div class="card"><a href="'+esc(x['link'])+'" target="_blank" rel="noopener">'+esc(x['title'])+'</a><div class="muted">'+esc(x['source'])+' • '+esc(x['published'])+'</div></div>' for x in news) if news else '<p>해당 거래일 뉴스가 확보되지 않았습니다. 가격 변동의 원인을 단정하지 않습니다.</p>')
+    body+='<p class="muted">Google News RSS 공개 헤드라인; 원문 검증과 인과 해석은 별도 필요.</p><h2>Part 2. 팩터 상관관계 교차 검증</h2>'
+    if s:
+        best=s[0]; body+='<div class="note">가장 높은 단일 표본내 설명력: '+esc(best['factors'][0])+f' (r={best["r"]:+.4f}, R²={best["r2"]:.2%}, n={best["n"]:,}). '+('값이 높은 종목이 상대적으로 상승하는 방향의 연관성.' if best['r']>0 else '값이 높은 종목이 상대적으로 하락하는 방향의 연관성.')+'</div>'+single_table(s[:10])
+        for names,heading in [(['Beta','Perf Week','Perf Month','Perf Quart','Perf Half','Perf Year','Perf YTD'],'변동성·모멘텀'),(['ROE','ROI','Gross Margin','Oper Margin','Profit Margin','FCF','Dividend Yield','P/E'],'수익성·가치·현금흐름')]: body+='<h3>'+heading+'</h3>'+single_table([f for f in s if f['factors'][0] in names])
+    else: body+='<p>분석 가능한 팩터 표본 부족.</p>'
+    if p: body+='<h3>두 팩터 결합 상위 5</h3>'+pair_table(p[:5])
+    body+='<h2>Part 3. 종합 해석 및 제약</h2><p>지수·섹터·당일 종목 수익률과 팩터 상관을 함께 확인할 수 있습니다. 헤드라인과 수치가 같은 방향인지는 추가 원문 검증이 필요하며, 단일 거래일의 단면 회귀는 뉴스의 인과적 영향이나 장래 수익률을 증명하지 않습니다. 서로 다른 결측 표본 및 상위 조합 선택 편향을 주의하십시오.</p><p class="muted">지수: Yahoo Finance 일별 종가. 뉴스: Google News RSS. 팩터: '+esc(meta['source'])+'.</p>'
+    path.write_text(page('미국 증시 마감 시황 & 팩터 연계 분석',meta['session'],body),encoding='utf-8')
+
+def export_workbook(path,df,original,meta,clean,raw):
+    wb=Workbook(); ws=wb.active; ws.title='종목별 지표'; ws.freeze_panes='D2'; ws.sheet_view.showGridLines=False
+    navy='173D72'; pale='E7EEF7'
+    def cellval(v):
+        if v is None or pd.isna(v): return None
+        if isinstance(v,np.generic): return v.item()
+        if isinstance(v,str) and v.startswith(('=','+','-','@')): return '\''+v
+        return v
+    def header(sheet,values,col=1):
+        for j,c in enumerate(values,col):
+            x=sheet.cell(1,j,c); x.fill=PatternFill('solid',fgColor=navy); x.font=Font(color='FFFFFF',bold=True); x.alignment=Alignment(horizontal='center',wrap_text=True); sheet.column_dimensions[get_column_letter(j)].width=max(12,min(48,len(str(c))+4))
+        sheet.row_dimensions[1].height=31; sheet.freeze_panes='A2'; sheet.sheet_view.showGridLines=False
+    header(ws,COLUMNS,2); ws.freeze_panes='D2'; ws.column_dimensions['A'].width=2; ws.column_dimensions['D'].width=38; ws.column_dimensions['E'].width=23; ws.column_dimensions['F'].width=30; ws.auto_filter.ref=f'B1:{get_column_letter(len(COLUMNS)+1)}{len(df)+1}'
+    for i,row in enumerate(df.itertuples(index=False,name=None),2):
+        for j,value in enumerate(row,2):
+            cell=ws.cell(i,j,cellval(value)); c=COLUMNS[j-2]
+            if c in PERCENT: cell.number_format='0.00%;[Red]-0.00%'
+            elif c in BIG: cell.number_format='#,##0;[Red]-#,##0'
+            elif c in COLUMNS[6:]: cell.number_format='0.00;[Red]-0.00'
+    # Keep a hidden English-schema copy for backwards-compatible re-imports.
+    screener=wb.copy_worksheet(ws); screener.title='Screener'; screener.sheet_state='hidden'
+    quality=wb.create_sheet('Coverage'); header(quality,['Field','Available','Missing','Coverage','Definition']); quality.column_dimensions['E'].width=90
+    for c in COLUMNS[1:]: quality.append([c,int(df[c].notna().sum()),int(df[c].isna().sum()),float(df[c].notna().mean()) if len(df) else 0,DEFINITIONS.get(c,'Provider/listing data')]); quality.cell(quality.max_row,4).number_format='0.0%'
+    specs=wb.create_sheet('Metadata'); header(specs,['Property','Value']); specs.column_dimensions['B'].width=100
+    for k,v in meta.items(): specs.append([k,cellval(json.dumps(v,ensure_ascii=False) if isinstance(v,(dict,list)) else v)])
+    specs.append(['Analysis','Samplewise complete cases; strict interior quantile trim; no imputation']); specs.append(['Source links','https://nasdaqtrader.com/Trader.aspx?id=SymbolDirDefs']); specs.append(['Source links','https://ranaroussi.github.io/yfinance/'])
+    audit=wb.create_sheet('Collection audit'); ac=['Ticker','Yahoo Symbol','Exchange','price_ok','fund_ok','Price fetched at','Fundamental fetched at','Financial currency','Quote Type','Errors','Input Warning','Price source','Fundamental source']; header(audit,ac); audit.column_dimensions['J'].width=65; audit.column_dimensions['K'].width=65
+    for row in original.reindex(columns=ac).itertuples(index=False,name=None): audit.append([cellval('; '.join(map(str,x)) if isinstance(x,list) else x) for x in row])
+    for label,results in [('Clean single',clean[0]),('Clean pairs',clean[1]),('Raw single',raw[0]),('Raw pairs',raw[1])]:
+        sheet=wb.create_sheet(label); cols=['Factor 1','Factor 2','Pearson r','R²','Adjusted R²','Incremental R²','Before','N','Intercept','Slope 1','Slope 2','Equation']; header(sheet,cols); sheet.column_dimensions['L'].width=90
+        for f in results:
+            sheet.append([f['factors'][0],f['factors'][1] if len(f['factors'])==2 else None,f.get('r'),f['r2'],f['adjusted_r2'],f.get('incremental_r2'),f['before'],f['n'],f['intercept'],f['slopes'][0],f['slopes'][1] if len(f['slopes'])==2 else None,formula(f)])
+            for j in (4,5,6): sheet.cell(sheet.max_row,j).number_format='0.00%'
+            for j in (9,10,11): sheet.cell(sheet.max_row,j).number_format='0.000000E+00'
+    wb.save(path)
+    check=load_workbook(path,read_only=True)
+    try:
+        sheet=check['Screener']; first=list(sheet.iter_rows(min_row=1,max_row=1,values_only=True))[0]
+        assert sheet.max_row==len(df)+1; assert first[2]=='Ticker'; assert first[10]=='Change'
+    finally: check.close()
+
+def explorer_report(path,df,meta):
+    rows=json.loads(df.reindex(columns=COLUMNS[1:]).to_json(orient='records',double_precision=15))
+    data=json.dumps({'rows':rows,'columns':COLUMNS[1:],'factors':FACTORS,'percent':sorted(PERCENT),'meta':{'session':meta['session'],'mode':meta['mode'],'complete':bool(meta.get('complete'))}},ensure_ascii=False,allow_nan=False).replace('<','\\u003c')
+    template=(ROOT/'explorer_template.html').read_text(encoding='utf-8')
+    path.write_text(template.replace('__FACTORS_DATA__',data),encoding='utf-8')
+
+def run_reports(original,meta,trim=.015,min_n=30,online_news=True,log=print):
+    target=date.fromisoformat(meta['session'])
+    completed=meta.get('collection_completed_at')
+    stamp=datetime.fromisoformat(completed).astimezone(KST) if completed else datetime.now(KST)
+    run_name=f'{target:%Y%m%d}_{stamp:%H%M%S_%f}'
+    out=RESULTS/run_name
+    out.mkdir(parents=True,exist_ok=False)
+    df=prep(original); adf=analytic_frame(df,meta)
+    log('Computing 29 factor correlations and up to 406 two-factor combinations…')
+    clean=analyze(adf,trim,min_n,log); raw=analyze(adf,0,min_n,log); meta=dict(meta,trim_per_tail=trim,min_n=min_n,version=VERSION)
+    excel=out/f'Factors_Data_{target}.xlsx'; corr=out/f'Factors_Correlation_{target}.html'; daily=out/f'Factors_Daily_{target}.html'; explorer=out/f'Factors_Explorer_{target}.html'
+    export_workbook(excel,df,original,meta,clean,raw); log(f'Excel verified: {excel.name}')
+    corr_report(corr,adf,meta,clean,raw,trim,min_n); log(f'Correlation report: {corr.name}')
+    indices,news=market_info(target,log) if online_news else ([{'index':k,'price':None,'change':None} for k in INDEXES],[])
+    daily_report(daily,adf,meta,clean,indices,news); log(f'Daily report: {daily.name}')
+    explorer_report(explorer,df,meta); log(f'Interactive explorer: {explorer.name}')
+    atomic_json(out/'manifest.json',{'metadata':meta,'files':[excel.name,corr.name,daily.name,explorer.name],'news':news,'indices':indices})
+    return {'folder':str(out),'relative_folder':out.relative_to(RESULTS).as_posix(),'files':[p.name for p in (excel,corr,daily,explorer)],'metadata':meta,'single':len(clean[0]),'pairs':len(clean[1])}

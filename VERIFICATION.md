@@ -36,3 +36,11 @@ Date: 2026-12-22 (KST)
 - Live Nasdaq Trader listing refresh: 5,994 eligible symbols; NASDAQ exchange 3,456. Live iShares holdings published 2026-12-21: IVV 503/504 matched (HOLX unmatched), IQQ 101/101 matched, IWM 1,961/1,973 matched (12 unmatched, logged). ETF holdings are index proxies, not official point-in-time constituents.
 - Live Nasdaq 100 10-stock test, completed US session 2026-12-22: 10/10 price and financial responses; Beta, P/E, EPS, ROE, ROI (ROA proxy), P/B, market cap, revenue, net income, forward P/E, PEG all 10/10; FCF 9/10. Generated Excel and three HTML reports in an isolated temporary directory; raw fits 29/29 factors and 406/406 pairs. No full-index financial collection was performed.
 - SHA-256 comparison: all 27 original files under results/cache/logs unchanged.
+
+## v0.3.0 verification (2026-12-23 KST)
+
+- 22 offline regression tests include fresh/fast collection, next-session incremental bars, cached raw valuation recalculation, cross-scope zero symbol requests, strict historical safeguards, split-triggered rebuild and stale fundamentals refresh. Frontend scripts passed Node syntax check.
+- Live isolated 5-stock sample (AAPL, AMD, AMZN, MSFT, NVDA): first fast collection 10 symbol-level provider calls, 12.502 s; repeated in Nasdaq 100 scope using same-session cross-scope snapshots 0 symbol-level calls, 0.225 s, all 5/5 price and financial responses and core factor coverage. Session confirmation is separate and not included in symbol call count. Excel and three HTML reports generated.
+- Live 2026-12-21 to 2026-12-22 incremental bars for AAPL and AMD: all calculated price fields matched fresh 410-day queries within relative tolerance 1e-6. Mocked next-session collection reduced per-symbol calls from 2 to 1, with fresh target price and cached raw fundamentals; split case triggered full rebuild.
+- Full-universe speed was not measured; at 0.6 seconds per symbol-level request, one price query per 5,994 symbols takes at least about 60 minutes before additional refreshes and overhead.
+- Final regression run: 22/22 passed (19.996 s). SHA-256 comparison found all 27 original results/cache/logs files unchanged.

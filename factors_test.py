@@ -23,6 +23,38 @@ def synthetic(n=150):
 
 
 class Tests(unittest.TestCase):
+    def test_fast_incremental_financial_cache_and_cross_scope(self):
+        first=date(2026,12,17); second=first+timedelta(days=1); third=second+timedelta(days=1)
+        rows=[{'Ticker':'AAPL','Yahoo Symbol':'AAPL','Company':'Apple','Exchange':'NASDAQ'}]
+        listing={'retrieved_at':'test','sources':{},'rows':rows}
+        def hist(symbol,start,end):
+            ds=[start+timedelta(days=i) for i in range((end-start).days)]; vals=[100+(d-first).days*.1+50 for d in ds]
+            return pd.DataFrame({'Close':vals,'High':np.array(vals)+2,'Low':np.array(vals)-2,'Volume':100.,'Dividends':0.,'Stock Splits':0.},index=ds)
+        class Provider:
+            def get_info(self): return {'beta':1.2,'trailingEps':2.,'forwardEps':3.,'bookValue':10.,'sharesOutstanding':100.,'quoteType':'EQUITY'}
+        with tempfile.TemporaryDirectory() as tmp,patch.object(e,'CACHE',Path(tmp)),patch.object(e,'latest_session',return_value=first) as session,patch.object(e,'history',side_effect=hist) as hp,patch.object(e.yf,'Ticker',return_value=Provider()) as vendor:
+            e.atomic_json(Path(tmp)/'latest_universe.json',listing)
+            a,m=e.collect(delay=.2,refresh=False,collection_mode='fast',log=lambda s:None); self.assertEqual(m['provider_calls'],2); self.assertEqual(vendor.call_count,1)
+            session.return_value=second; b,m=e.collect(delay=.2,refresh=False,collection_mode='fast',log=lambda s:None)
+            self.assertEqual(m['provider_calls'],1); self.assertEqual(m['incremental_price_rows'],1); self.assertEqual(m['financial_cached_rows'],1); self.assertEqual(vendor.call_count,1); self.assertEqual(b['Fundamental fetched at'].iloc[0],a['Fundamental fetched at'].iloc[0]); self.assertAlmostEqual(b['P/E'].iloc[0],b['Price'].iloc[0]/2); self.assertAlmostEqual(b['Market Cap'].iloc[0],b['Price'].iloc[0]*100); self.assertEqual(hp.call_args.args[1],first-timedelta(days=14))
+            expected=e.close_history(hist('AAPL',second-timedelta(days=410),second+timedelta(days=1)),second)
+            for k,v in expected.items(): self.assertAlmostEqual(b[k].iloc[0],v)
+            root=e.universe_root('nasdaq100'); e.atomic_json(root/'latest_universe.json',dict(listing,universe_scope='nasdaq100'))
+            c,m=e.collect(delay=.2,refresh=False,collection_mode='fast',universe_scope='nasdaq100',log=lambda s:None); self.assertEqual(m['provider_calls'],0); self.assertEqual(m['same_session_shared_rows'],1); self.assertTrue(c['Fundamental reused'].iloc[0]); self.assertEqual(c['Fundamental latest session'].iloc[0],str(first))
+            # Earlier-day cached inputs cannot become an exact-session historical archive.
+            session.return_value=third; d,m=e.collect(second,delay=.2,refresh=False,historical_financials='archived',log=lambda s:None); self.assertEqual(m['fund_ok'],0); self.assertEqual(m['price_ok'],1)
+            session.return_value=second; f,m=e.collect(delay=.2,refresh=False,collection_mode='fresh',log=lambda s:None); self.assertEqual(m['provider_calls'],1); self.assertFalse(f['Fundamental reused'].iloc[0]); self.assertEqual(vendor.call_count,2)
+    def test_fast_split_rebuild_and_stale_financial(self):
+        target=date(2026,12,17); next_day=target+timedelta(days=1)
+        def bars(start,end,adjusted=False):
+            ds=[start+timedelta(days=i) for i in range((end-start).days)]; v=50. if adjusted else 100.
+            return pd.DataFrame({'Close':v,'High':v+2,'Low':v-2,'Volume':100.,'Dividends':0.,'Stock Splits':[2. if adjusted and d==next_day else 0. for d in ds]},index=ds)
+        with tempfile.TemporaryDirectory() as tmp,patch.object(e,'CACHE',Path(tmp)),patch.object(e,'history',side_effect=lambda symbol,start,end:bars(start,end,end>next_day)) as hp:
+            _,m=e.cached_price_history('AAPL',target,lambda fn:fn()); self.assertEqual(m['Price history mode'],'full')
+            h,m=e.cached_price_history('AAPL',next_day,lambda fn:fn()); self.assertEqual(hp.call_count,3); self.assertTrue(m['Price history split detected']); self.assertIn('rebuild',m['Price history mode']); self.assertEqual(h.Close.iloc[0],50.)
+            e.fast_write('AAPL','financial',{'info':{'beta':1.},'fetched_at':'1999-01-01T00:00:00+00:00','session':'1999-01-01'})
+            with patch.object(e.yf,'Ticker') as vendor:
+                vendor.return_value.get_info.return_value={'beta':2.}; p,mode=e.financial_snapshot('AAPL',next_day,7,lambda fn:fn()); self.assertEqual(mode,'fresh'); self.assertEqual(p['info']['beta'],2.)
     def test_index_holdings_parser(self):
         raw='Fund Holdings as of,"Dec 21, 2026"\n\nTicker,Name,Asset Class\nAAPL,Apple,Equity\nBRK B,Berkshire,Equity\nBRK.B,Duplicate,Equity\nUSD,Cash,Cash\nESZ6,Futures,Futures\n-,Invalid,Equity\n'
         self.assertEqual(e.parse_index_holdings(raw,2,3),({'AAPL','BRK-B'},'2026-12-21'))

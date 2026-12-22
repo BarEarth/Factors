@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import base64
 import csv
+import gzip
+import hashlib
 import html
 import io
 import itertools
@@ -11,6 +13,7 @@ import math
 import re
 import time
 import threading
+import uuid
 from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 import xml.etree.ElementTree as ET
 from datetime import date, datetime, timedelta, timezone
@@ -29,7 +32,7 @@ from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
-VERSION = '0.2.3'
+VERSION = '0.3.0'
 ROOT = Path(__file__).resolve().parent
 RESULTS = ROOT / 'results'
 CACHE = ROOT / 'cache'
@@ -49,6 +52,9 @@ INDEX_HOLDINGS = {
 INDEXES = {'Dow Jones':'^DJI','S&P 500':'^GSPC','Nasdaq Composite':'^IXIC','Russell 2000':'^RUT'}
 INFO_KEYS = {'ROE':'returnOnEquity','ROI':'returnOnAssets','Gross Margin':'grossMargins','Oper Margin':'operatingMargins','Profit Margin':'profitMargins','EPS':'trailingEps','PEG':'trailingPegRatio','P/B':'priceToBook','Debt/Equity':'debtToEquity','Current Ratio':'currentRatio','Revenue':'totalRevenue','Net Income':'netIncomeToCommon','Beta':'beta','FCF':'freeCashflow','Shares Outstanding':'sharesOutstanding'}
 PRICE_FIELDS = ['Price','Change','Volume','Perf Week','Perf Month','Perf Quart','Perf Half','Perf Year','Perf YTD','52W High','52W Low','Dividend Yield','price_ok','Price fetched at','Price source']
+PRICE_AUDIT_FIELDS = ['Price history mode','Price history full refresh at','Price history cached at','Price history split detected']
+FUND_CACHE_FIELDS = set(INFO_KEYS.values())|{'sector','industry','country','currency','financialCurrency','marketCap','trailingPE','forwardPE','forwardEps','bookValue','pegRatio','quoteType','shortName','longName'}
+FAST_HISTORY_COLUMNS = ['Open','High','Low','Close','Volume','Dividends','Stock Splits','Capital Gains']
 KEY_FINANCIALS = ['Beta','P/E','EPS','ROE','ROI','P/B','Market Cap','Revenue','Net Income','FCF','Forward P/E','PEG']
 DEFINITIONS = {'Price':'Completed regular-session close (USD), Yahoo split-adjusted price series, no dividend adjustment','Change':'Target session close / previous trading session close - 1','Volume':'Target-session volume, shares','Perf Week':'Latest close / close 5 prior trading sessions - 1','Perf Month':'21 prior sessions','Perf Quart':'63 prior sessions','Perf Half':'126 prior sessions','Perf Year':'252 prior sessions','Perf YTD':'Latest close / last close of previous calendar year - 1','ROI':'ROA proxy (Yahoo returnOnAssets), not ROIC; explicitly labeled proxy','ROE':'Yahoo returnOnEquity, decimal','Beta':'Yahoo reported beta (provider definition); no substitute estimation','Dividend Yield':'Trailing 365-day cash distributions per share / target close, decimal; zero only if history contains dividend field and complete 365-day coverage','Market Cap':'Target close × provider current shares outstanding; fallback Yahoo snapshot marketCap; timing approximation','P/E':'Target close / positive trailing EPS; if EPS unavailable, positive Yahoo trailingPE snapshot fallback (audit records basis)','Forward P/E':'Target close / positive forward EPS; if unavailable, positive Yahoo forwardPE snapshot fallback','P/B':'Target close / positive current book value per share when available; else Yahoo priceToBook','PEG':'Yahoo trailingPegRatio; fallback pegRatio (provider methodology), latest snapshot; audit records field','Debt/Equity':'Yahoo reported percentage points, e.g. 49.73 = 49.73%','52W High':'Highest daily High in last 365 calendar days','52W Low':'Lowest daily Low in last 365 calendar days','Revenue':'Latest vendor trailing revenue, USD if financial currency USD','Net Income':'Latest vendor net income to common, USD if financial currency USD','FCF':'Latest vendor free cash flow, USD if financial currency USD','Shares Outstanding':'Current vendor snapshot, shares; timing approximation'}
 
@@ -181,6 +187,113 @@ def history(symbol,start,end):
     if h.empty or 'Close' not in h: raise RuntimeError(f'{symbol}: empty price history')
     h=h.copy(); h.index=pd.Index([x.date() for x in h.index]); h=h[~h.index.duplicated(keep='last')].sort_index(); return h
 
+def validate_collection_mode(mode,days):
+    if mode not in ('fast','fresh'): raise ValueError('Collection mode must be fast or fresh.')
+    if isinstance(days,bool) or not isinstance(days,int) or not 1<=days<=14: raise ValueError('Financial cache days must be 1–14.')
+
+def fast_path(symbol,kind):
+    # Hash preserves share classes and avoids Windows reserved filenames and path traversal.
+    return CACHE/'fast_v030'/kind/(hashlib.sha256(symbol.encode('utf-8')).hexdigest()+'.json.gz')
+
+def fast_read(symbol,kind):
+    path=fast_path(symbol,kind)
+    if not path.is_file(): return None
+    try:
+        with gzip.open(path,'rt',encoding='utf-8') as f: payload=json.load(f)
+        return payload if isinstance(payload,dict) and payload.get('symbol')==symbol and payload.get('schema')==1 else None
+    except (OSError,ValueError,TypeError): return None
+
+def fast_write(symbol,kind,payload,log=print):
+    path=fast_path(symbol,kind); temp=path.with_name(path.name+'.'+uuid.uuid4().hex+'.tmp')
+    try:
+        path.parent.mkdir(parents=True,exist_ok=True)
+        with gzip.open(temp,'wt',encoding='utf-8',compresslevel=3) as f:
+            json.dump(dict(payload,symbol=symbol,schema=1),f,allow_nan=False,ensure_ascii=False,separators=(',',':'))
+        temp.replace(path)
+    except (OSError,ValueError,TypeError) as exc:
+        log(f'WARNING: Cache write failed for {symbol} ({kind}): {exc}')
+    finally:
+        if temp.is_file():
+            try: temp.unlink()
+            except OSError: pass
+
+def elapsed_days(timestamp):
+    try:
+        return (datetime.fromisoformat(now_iso())-datetime.fromisoformat(timestamp)).total_seconds()/86400
+    except (ValueError,TypeError): return None
+
+def valid_info(info):
+    return isinstance(info,dict) and bool(info) and any(k in info for k in (*INFO_KEYS.values(),'trailingPE','marketCap','sector','quoteType','shortName','longName'))
+
+def financial_snapshot(symbol,actual,days,request,log=print,force=False):
+    """Return the raw input snapshot (not computed multiples), retaining its actual retrieval time."""
+    p=fast_read(symbol,'financial') if not force else None
+    if p and valid_info(p.get('info')):
+        age=elapsed_days(p.get('fetched_at'))
+        try: session_age=(actual-date.fromisoformat(p['session'])).days
+        except (KeyError,ValueError,TypeError): session_age=-1
+        # Stagger expiration slightly (up to 2 days earlier) to avoid all-symbol refresh bursts.
+        ttl=days-int(hashlib.sha256(symbol.encode()).hexdigest()[:8],16)%3 if days>=5 else days
+        if age is not None and 0<=age<ttl and 0<=session_age<ttl:
+            return p,'cached'
+    info=request(lambda:yf.Ticker(symbol).get_info())
+    if not valid_info(info): raise RuntimeError('Fundamental response empty or invalid')
+    subset={k:v for k,v in info.items() if k in FUND_CACHE_FIELDS and (v is None or isinstance(v,(str,bool,int,float,np.number)))}
+    subset={k:(number(v) if isinstance(v,(float,np.number)) else v) for k,v in subset.items()}
+    p={'info':subset,'fetched_at':now_iso(),'session':str(actual)}
+    fast_write(symbol,'financial',p,log)
+    return p,'fresh'
+
+def decode_history(payload):
+    try:
+        h=pd.DataFrame(payload['rows'],columns=['Date',*payload['columns']]); h.index=pd.Index([date.fromisoformat(x) for x in h.pop('Date')]); h=h.sort_index()
+        if h.empty or not h.index.is_unique or 'Close' not in h: return None
+        return h
+    except (ValueError,TypeError,KeyError): return None
+
+def encode_history(h):
+    columns=[c for c in FAST_HISTORY_COLUMNS if c in h]
+    return {'columns':columns,'rows':[[str(d),*[number(x) for x in row]] for d,row in zip(h.index,h[columns].itertuples(index=False,name=None))]}
+
+def overlap_matches(old,new):
+    """Validate overlapping adjusted bars and actions before extending a series."""
+    dates=old.index.intersection(new.index)
+    if len(dates)<2 or dates[-1]!=old.index[-1]: return False
+    if set(old.columns)!=set(new.columns): return False
+    for col in old.columns:
+        if not np.allclose(old.loc[dates,col].astype(float),new.loc[dates,col].astype(float),rtol=1e-6,atol=1e-7,equal_nan=True): return False
+    # Missing overlapping sessions can indicate a partial response.
+    return old.loc[(old.index>=new.index[0])&(old.index<=old.index[-1])].index.equals(dates)
+
+def cached_price_history(symbol,target,request,log=print):
+    """Use compact local daily bars, refresh 14 days of overlap, and periodically rebuild."""
+    start=target-timedelta(days=410); end=target+timedelta(days=1)
+    payload=fast_read(symbol,'prices'); old=decode_history(payload) if payload else None
+    mode='full'; split=False; full_at=None; fetched_at=None; h=None
+    if old is not None and old.index[-1]<=target:
+        full_age=elapsed_days(payload.get('full_refresh_at'))
+        # Drop old series on a long gap or after 14 calendar days since a full refresh.
+        if full_age is not None and 0<=full_age<14 and target-old.index[-1]<=timedelta(days=30):
+            if old.index[-1]==target:
+                close_history(old,target)
+                return old,{'Price history mode':'same-session bars cache','Price history full refresh at':payload['full_refresh_at'],'Price history cached at':payload['fetched_at'],'Price history split detected':bool(payload.get('split_detected'))}
+            new=request(lambda:history(symbol,max(start,old.index[-1]-timedelta(days=14)),end))
+            new=new[[c for c in FAST_HISTORY_COLUMNS if c in new]]
+            split=bool((new.loc[new.index>old.index[-1],'Stock Splits'].fillna(0)!=0).any()) if 'Stock Splits' in new else False
+            if not split and overlap_matches(old,new):
+                h=pd.concat([old.loc[old.index<new.index[0]],new]).sort_index(); mode='incremental'; full_at=payload['full_refresh_at']
+            else:
+                mode='full rebuild (adjustment/overlap change)'; split=True
+    if h is None:
+        h=request(lambda:history(symbol,start,end)); h=h[[c for c in FAST_HISTORY_COLUMNS if c in h]]; full_at=now_iso()
+        if old is not None and old.index[-1]<target:
+            if 'Stock Splits' in h and (h.loc[h.index>old.index[-1],'Stock Splits'].fillna(0)!=0).any(): split=True
+            elif not overlap_matches(old,h): split=True
+    h=h.loc[(h.index>=start)&(h.index<=target)]
+    close_history(h,target)  # Never cache a partial/non-target series as a valid current session.
+    fetched_at=now_iso(); fast_write(symbol,'prices',dict(encode_history(h),full_refresh_at=full_at,fetched_at=fetched_at,split_detected=split),log)
+    return h,{'Price history mode':mode,'Price history full refresh at':full_at,'Price history cached at':fetched_at,'Price history split detected':split}
+
 def latest_session():
     now=datetime.now(NY); today=now.date(); h=history('SPY',today-timedelta(days=15),today+timedelta(days=1))
     # Conservatively wait beyond the usual US regular close. Holidays follow observed bars.
@@ -283,8 +396,9 @@ def read_checkpoint(path,log=print):
                 except (ValueError,KeyError,TypeError): log('Skipped incomplete checkpoint record')
     return states
 
-def collect(target=None,limit=0,delay=1.0,log=print,progress=lambda *a:None,stop=lambda:False,refresh=True,workers=1,historical_financials='latest',universe_scope='all'):
+def collect(target=None,limit=0,delay=1.0,log=print,progress=lambda *a:None,stop=lambda:False,refresh=True,workers=1,historical_financials='latest',universe_scope='all',collection_mode='fresh',financial_cache_days=7):
     select_universe([],limit)
+    validate_collection_mode(collection_mode,financial_cache_days)
     scope_root=universe_root(universe_scope)
     if isinstance(workers,bool) or not isinstance(workers,int) or not 1<=workers<=4: raise ValueError('Workers must be 1–4.')
     if historical_financials not in ('latest','archived'): raise ValueError('Historical financials mode must be latest or archived.')
@@ -297,6 +411,8 @@ def collect(target=None,limit=0,delay=1.0,log=print,progress=lambda *a:None,stop
     log(f'Confirmed trading session: {target}')
     historical=target<actual
     hybrid=historical and historical_financials=='latest'
+    fast=collection_mode=='fast' and not historical
+    log(f'Collection mode: {"fast (price + financial caches)" if fast else "fresh / historical policy"} | financial cache max {financial_cache_days} calendar days; historical policies unchanged')
     archived_session=scope_root/target.isoformat()
     price_session=scope_root/'historical_prices'/target.isoformat()
     # Historical reconstructions never overwrite or contaminate the original live snapshot.
@@ -330,6 +446,17 @@ def collect(target=None,limit=0,delay=1.0,log=print,progress=lambda *a:None,stop
         # Reuse only verified exact-date records from the original all-stock archive, without writing it.
         archive={**read_checkpoint(CACHE/target.isoformat()/'checkpoint.jsonl',log),**archive}
         if hybrid: historical_price_cache={**read_checkpoint(CACHE/'historical_prices'/target.isoformat()/'checkpoint.jsonl',log),**historical_price_cache}
+    shared={}
+    if fast:
+        # Read other universes' SAME-session snapshots, never their historical-latest reconstructions.
+        for other in UNIVERSE_LABELS:
+            if other==universe_scope: continue
+            for ticker,candidate in read_checkpoint(universe_root(other)/target.isoformat()/'checkpoint.jsonl',log).items():
+                if candidate.get('Target Date')!=str(target) or not candidate.get('price_ok'): continue
+                previous=shared.get(ticker,{})
+                rank=lambda x:(bool(x.get('fund_ok')),not bool(x.get('Fundamental reused')),x.get('Fundamental fetched at') or '')
+                if not previous or rank(candidate)>rank(previous): shared[ticker]=candidate
+        log(f'Same-session cross-universe cache: {len(shared):,} available price records')
     if historical:
         if hybrid:
             log(f'YAHOO LATEST SNAPSHOT MODE: prices={target}; fundamentals=latest query snapshot (latest completed session {actual}). Approximate mixed-date analysis, NOT point-in-time backtest.')
@@ -344,7 +471,7 @@ def collect(target=None,limit=0,delay=1.0,log=print,progress=lambda *a:None,stop
     paused_reason=''; consecutive=0; cached=0; processed=0; request_count=0
     def paused(): return halt.is_set() or stop()
     class Paused(Exception): pass
-    def request(fn):
+    def request_once(fn):
         nonlocal next_request,request_count
         with gate:
             while time.monotonic()<next_request:
@@ -353,6 +480,17 @@ def collect(target=None,limit=0,delay=1.0,log=print,progress=lambda *a:None,stop
             if paused(): raise Paused()
             next_request=time.monotonic()+float(delay); request_count+=1
         return fn()
+    def request(fn):
+        try: return request_once(fn)
+        except Exception as exc:
+            # One bounded, interruptible retry for transient network failures only; never retry throttling/auth.
+            if not fast or not connection_error(exc) or rate_error(exc) or any(x in str(exc).lower() for x in ('401','403','unauthorized','forbidden','certificate')): raise
+            log('Transient connection failure; retrying once after 8 seconds: '+str(exc)[:160])
+            until=time.monotonic()+8
+            while time.monotonic()<until:
+                if paused(): raise Paused()
+                time.sleep(min(.1,max(0,until-time.monotonic())))
+            return request_once(fn)
     def save(item):
         with state_lock:
             states[item['Ticker']]=dict(item)
@@ -364,7 +502,8 @@ def collect(target=None,limit=0,delay=1.0,log=print,progress=lambda *a:None,stop
         if historical and not hybrid:
             archived=archive.get(ticker,{})
             if (archived.get('Target Date')==str(target) and archived.get('Yahoo Symbol')==listing['Yahoo Symbol']
-                    and archived.get('price_ok') and archived.get('fund_ok')):
+                    and archived.get('price_ok') and archived.get('fund_ok')
+                    and (not archived.get('Fundamental reused') or archived.get('Fundamental latest session')==str(target))):
                 item=dict(archived)
                 item['Fundamental source']='Exact-session archive: '+str(archived.get('Fundamental source') or 'unknown')
                 item['Input Warning']='Archived session snapshot; exact filing-time availability is not verified.'
@@ -378,19 +517,41 @@ def collect(target=None,limit=0,delay=1.0,log=print,progress=lambda *a:None,stop
                 return i,item,'CACHED',None
             # If a historical reconstruction contains a previous archived record, never
             # substitute a current quote or claim a historical filing-time snapshot.
-            if prior.get('price_ok') and prior.get('fund_ok'):
+            if prior.get('price_ok') and prior.get('fund_ok') and (not prior.get('Fundamental reused') or prior.get('Fundamental latest session')==str(target)):
                 return i,prior,'CACHED',None
-        if prior.get('price_ok') and prior.get('fund_ok'): return i,prior,'CACHED',None
+        def reusable_fund(candidate):
+            if not candidate.get('fund_ok'): return False
+            if not candidate.get('Fundamental reused'): return True
+            age=elapsed_days(candidate.get('Fundamental fetched at'))
+            return fast and age is not None and 0<=age<financial_cache_days
+        if prior.get('price_ok') and reusable_fund(prior): return i,prior,'CACHED',None
         item=dict(prior); item.update(listing); item['Target Date']=str(target); item['Errors']=[]; phase='price'
+        if item.get('fund_ok') and not reusable_fund(item):
+            # Switching to fresh must not silently return earlier-day cached financial values.
+            for key in [*INFO_KEYS,'Market Cap','P/E','Forward P/E','Sector','Industry','Country','Valuation basis','Fundamental fetched at','Fundamental latest session','Fundamental source','Fundamental mode','Fundamental reused','Fundamental age days','Quote Type','Financial currency']:
+                item.pop(key,None)
+            item['fund_ok']=False; item.pop('Input Warning',None)
         try:
+            if fast and not item.get('price_ok'):
+                candidate=shared.get(ticker,{})
+                if candidate.get('Yahoo Symbol')==listing['Yahoo Symbol'] and candidate.get('price_ok'):
+                    if reusable_fund(candidate):
+                        item=dict(candidate,**{'Shared checkpoint reused':True,'Errors':[]}); save(item); return i,item,'CACHED',None
+                    item.update({k:candidate[k] for k in PRICE_FIELDS+PRICE_AUDIT_FIELDS if k in candidate}); item['Shared checkpoint reused']=True; save(item)
             if hybrid and not item.get('price_ok'):
                 # Reuse only timestamped price fields, never the archive's fundamental values.
                 for candidate in (historical_price_cache.get(ticker,{}),archive.get(ticker,{})):
                     if candidate.get('Target Date')==str(target) and candidate.get('Yahoo Symbol')==listing['Yahoo Symbol'] and candidate.get('price_ok'):
                         item.update({k:candidate[k] for k in PRICE_FIELDS if k in candidate}); item['Price cache reused']=True; save(item); break
             if not item.get('price_ok'):
-                h=request(lambda:history(listing['Yahoo Symbol'],target-timedelta(days=410),target+timedelta(days=1)))
-                item.update(close_history(h,target)); item['price_ok']=True; item['Price fetched at']=now_iso(); item['Price source']='Yahoo Finance'; save(item)
+                if fast:
+                    h,audit=cached_price_history(listing['Yahoo Symbol'],target,request,log); item.update(audit)
+                else:
+                    h=request(lambda:history(listing['Yahoo Symbol'],target-timedelta(days=410),target+timedelta(days=1)))
+                    if not historical:
+                        close_history(h,target); ts=now_iso(); fast_write(listing['Yahoo Symbol'],'prices',dict(encode_history(h),full_refresh_at=ts,fetched_at=ts,split_detected=False),log)
+                        item.update({'Price history mode':'full (fresh mode)','Price history full refresh at':ts,'Price history cached at':ts})
+                item.update(close_history(h,target)); item['price_ok']=True; item['Price fetched at']=item.get('Price history cached at') or now_iso(); item['Price source']='Yahoo Finance'; save(item)
             if historical and not hybrid:
                 item['fund_ok']=False
                 item['Fundamental source']='Unavailable: no exact-session archive'
@@ -399,9 +560,17 @@ def collect(target=None,limit=0,delay=1.0,log=print,progress=lambda *a:None,stop
                 return i,item,'OK',None
             if not item.get('fund_ok'):
                 phase='fundamentals'
-                info=request(lambda:yf.Ticker(listing['Yahoo Symbol']).get_info())
-                if not isinstance(info,dict) or not info or not any(k in info for k in (*INFO_KEYS.values(),'trailingPE','marketCap','sector','quoteType','shortName','longName')): raise RuntimeError('Fundamental response empty or invalid')
-                item.update(fundamentals(info,item.get('Price'))); item['Company']=info.get('longName') or info.get('shortName') or item['Company']; item['Quote Type']=info.get('quoteType'); item['Financial currency']=info.get('financialCurrency'); item['fund_ok']=True; item['Fundamental fetched at']=now_iso(); item['Fundamental source']='Yahoo Finance latest snapshot' if hybrid else 'Yahoo Finance'; item['Fundamental mode']='latest snapshot (NOT point-in-time)' if hybrid else 'latest completed session snapshot'; item['Fundamental latest session']=str(actual)
+                if fast:
+                    p,kind=financial_snapshot(listing['Yahoo Symbol'],actual,financial_cache_days,request,log,force=bool(item.get('Price history split detected'))); info=p['info']
+                elif not historical:
+                    p,kind=financial_snapshot(listing['Yahoo Symbol'],actual,financial_cache_days,request,log,force=True); info=p['info']
+                else:
+                    info=request(lambda:yf.Ticker(listing['Yahoo Symbol']).get_info()); p={'fetched_at':now_iso(),'session':str(actual)}; kind='fresh'
+                if not valid_info(info): raise RuntimeError('Fundamental response empty or invalid')
+                item.update(fundamentals(info,item.get('Price'))); item['Company']=info.get('longName') or info.get('shortName') or item['Company']; item['Quote Type']=info.get('quoteType'); item['Financial currency']=info.get('financialCurrency'); item['fund_ok']=True; item['Fundamental fetched at']=p['fetched_at']; item['Fundamental source']='Yahoo Finance latest snapshot' if hybrid else 'Yahoo Finance'; item['Fundamental mode']='latest snapshot (NOT point-in-time)' if hybrid else 'latest completed session snapshot'; item['Fundamental latest session']=p['session']; item['Fundamental reused']=kind=='cached'; item['Fundamental age days']=round(elapsed_days(p['fetched_at']) or 0,3)
+                if kind=='cached':
+                    item['Fundamental mode']='cached Yahoo snapshot (not re-queried)'; item['Input Warning']='Financial inputs reused within cache age limit; latest price-based values recalculated where raw denominators exist. Financial snapshot may predate target session.'
+                    basis=json.loads(item['Valuation basis']); item['Valuation basis']=json.dumps({k:v+'; cached financial inputs from '+p['session'] for k,v in basis.items()},ensure_ascii=False)
                 if hybrid: item['Input Warning']='Selected historical prices + financial snapshot fetched now; look-ahead bias possible. Not exact historical financials.'
                 save(item)
             return i,item,'OK',None
@@ -432,7 +601,9 @@ def collect(target=None,limit=0,delay=1.0,log=print,progress=lambda *a:None,stop
                     if rate_error(exc): paused_reason='Yahoo rate limit — checkpoint saved; resume later'; halt.set()
                     elif consecutive>=5 and not paused_reason: paused_reason='5 consecutive network/provider failures — checkpoint saved; resume later'; halt.set()
                 elif status=='OK': consecutive=0
-                log_fields(item,i,total,log,status)
+                if fast and not limit and status in ('OK','CACHED'):
+                    log(f'[{i}/{total}] {ticker} | {status} | price={item.get("Price history mode","checkpoint")} | financial={"cache" if item.get("Fundamental reused") else "snapshot"} | Beta={item.get("Beta")} | P/E={item.get("P/E")} | EPS={item.get("EPS")} | ROE={item.get("ROE")} | ROI={item.get("ROI")}')
+                else: log_fields(item,i,total,log,status)
                 progress(processed,total,ticker,status.lower())
             fill(pool)
     if stop() and not paused_reason: paused_reason='User paused'
@@ -457,6 +628,13 @@ def collect(target=None,limit=0,delay=1.0,log=print,progress=lambda *a:None,stop
             meta['historical_financials']='archived'
             log(f'Historical coverage: price={meta["price_ok"]}/{total}; archived financials={meta["fund_ok"]}/{total}; universe={universe_basis}')
     meta.update(universe_scope=universe_scope,universe_label=UNIVERSE_LABELS[universe_scope])
+    meta.update(collection_mode='fast' if fast else 'fresh',financial_cache_max_days=financial_cache_days if fast else 0,
+                financial_cached_rows=sum(bool(x.get('Fundamental reused')) for x in output),
+                incremental_price_rows=sum(x.get('Price history mode')=='incremental' for x in output),
+                same_session_shared_rows=sum(bool(x.get('Shared checkpoint reused')) for x in output))
+    if fast:
+        meta['fast_mode_note']='고속 모드: 재무 원시값은 최대 '+str(financial_cache_days)+'일 이내 조회본을 재사용하며 일부는 더 일찍 갱신합니다. 시세는 기준일 종가로 갱신하고 PER·시가총액 등은 가능한 경우 해당 종가와 저장 재무값으로 다시 계산합니다. 각 종목의 재무 조회일은 감사 시트에 표시합니다. 실시간 재무 전체 갱신은 새로 조회 모드를 사용하세요.'
+        log(f'Fast cache summary: financial reused={meta["financial_cached_rows"]}/{total} | incremental price={meta["incremental_price_rows"]}/{total} | shared same-session={meta["same_session_shared_rows"]}/{total} | provider calls={request_count}')
     if universe_scope!='all':
         meta.update({k:v for k,v in universe.items() if k.startswith('membership_')})
         if historical and universe_basis!='archived session listing':
@@ -571,6 +749,8 @@ def report_meta(meta):
         warning+='<div class="note">수집 대상: '+esc(meta['universe_label'])+'</div>'
     if meta.get('membership_source'):
         warning+='<div class="note">종목 목록 출처: '+esc(meta['membership_source'])+' · 기준일: '+esc(meta.get('membership_as_of') or meta.get('universe_retrieved_at',''))+' · 대조: '+esc(meta.get('membership_matched_count'))+'/'+esc(meta.get('membership_raw_count'))+'<br>'+esc(meta.get('membership_note',''))+'</div>'
+    if meta.get('fast_mode_note'):
+        warning+='<div class="note warn">'+esc(meta['fast_mode_note'])+'<br>재무 재사용 '+esc(meta.get('financial_cached_rows'))+' · 증분 시세 '+esc(meta.get('incremental_price_rows'))+' · 지수 간 재사용 '+esc(meta.get('same_session_shared_rows'))+'</div>'
     return '<p class="muted">'+esc(txt)+'</p>'+warning
 
 def corr_report(path,df,meta,clean,raw,trim,min_n):
@@ -652,7 +832,7 @@ def export_workbook(path,df,original,meta,clean,raw):
     specs=wb.create_sheet('Metadata'); header(specs,['Property','Value']); specs.column_dimensions['B'].width=100
     for k,v in meta.items(): specs.append([k,cellval(json.dumps(v,ensure_ascii=False) if isinstance(v,(dict,list)) else v)])
     specs.append(['Analysis','Samplewise complete cases; strict interior quantile trim; no imputation']); specs.append(['Source links','https://nasdaqtrader.com/Trader.aspx?id=SymbolDirDefs']); specs.append(['Source links','https://ranaroussi.github.io/yfinance/'])
-    audit=wb.create_sheet('Collection audit'); ac=['Ticker','Yahoo Symbol','Exchange','price_ok','fund_ok','Price fetched at','Fundamental fetched at','Financial currency','Quote Type','Errors','Input Warning','Price source','Fundamental source','Fundamental mode','Fundamental latest session','Valuation basis','Price cache reused']; header(audit,ac); audit.column_dimensions['J'].width=65; audit.column_dimensions['K'].width=65; audit.column_dimensions['P'].width=65
+    audit=wb.create_sheet('Collection audit'); ac=['Ticker','Yahoo Symbol','Exchange','price_ok','fund_ok','Price fetched at','Fundamental fetched at','Financial currency','Quote Type','Errors','Input Warning','Price source','Fundamental source','Fundamental mode','Fundamental latest session','Valuation basis','Price cache reused',*PRICE_AUDIT_FIELDS,'Fundamental reused','Fundamental age days','Shared checkpoint reused']; header(audit,ac); audit.column_dimensions['J'].width=65; audit.column_dimensions['K'].width=65; audit.column_dimensions['P'].width=65
     for row in original.reindex(columns=ac).itertuples(index=False,name=None): audit.append([cellval('; '.join(map(str,x)) if isinstance(x,list) else x) for x in row])
     for label,results in [('Clean single',clean[0]),('Clean pairs',clean[1]),('Raw single',raw[0]),('Raw pairs',raw[1])]:
         sheet=wb.create_sheet(label); cols=['Factor 1','Factor 2','Pearson r','R²','Adjusted R²','Incremental R²','Before','N','Intercept','Slope 1','Slope 2','Equation']; header(sheet,cols); sheet.column_dimensions['L'].width=90
@@ -669,7 +849,7 @@ def export_workbook(path,df,original,meta,clean,raw):
 
 def explorer_report(path,df,meta):
     rows=json.loads(df.reindex(columns=COLUMNS[1:]).to_json(orient='records',double_precision=15))
-    data=json.dumps({'rows':rows,'columns':COLUMNS[1:],'factors':FACTORS,'percent':sorted(PERCENT),'meta':{'session':meta['session'],'mode':meta['mode'],'complete':bool(meta.get('complete')),'historical_note':meta.get('historical_note',''),'universe_basis':meta.get('universe_basis',''),**{k:v for k,v in meta.items() if k.startswith('membership_') or k in ('universe_label','universe_retrieved_at')}}},ensure_ascii=False,allow_nan=False).replace('<','\\u003c')
+    data=json.dumps({'rows':rows,'columns':COLUMNS[1:],'factors':FACTORS,'percent':sorted(PERCENT),'meta':{'session':meta['session'],'mode':meta['mode'],'complete':bool(meta.get('complete')),'historical_note':meta.get('historical_note',''),'universe_basis':meta.get('universe_basis',''),**{k:v for k,v in meta.items() if k.startswith('membership_') or k in ('universe_label','universe_retrieved_at','fast_mode_note','financial_cached_rows','incremental_price_rows','same_session_shared_rows')}}},ensure_ascii=False,allow_nan=False).replace('<','\\u003c')
     template=(ROOT/'explorer_template.html').read_text(encoding='utf-8')
     path.write_text(template.replace('__FACTORS_DATA__',data),encoding='utf-8')
 

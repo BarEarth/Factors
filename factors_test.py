@@ -42,14 +42,71 @@ class Tests(unittest.TestCase):
         self.assertEqual(e.resolve_collection_session(date(2026,12,20),actual,today,log.append),actual)
         self.assertEqual(e.resolve_collection_session(actual,actual,today,log.append),actual)
         self.assertTrue(any('2026-12-18' in x for x in log))
-        with self.assertRaisesRegex(ValueError,'Historical date'):
-            e.resolve_collection_session(date(2026,12,17),actual,today,log.append)
+        with patch.object(e,'history',return_value=pd.DataFrame({'Close':[10,11]},index=[date(2026,12,16),date(2026,12,17)])) as hist:
+            self.assertEqual(e.resolve_collection_session(date(2026,12,17),actual,today,log.append),date(2026,12,17))
+            self.assertEqual(hist.call_args.args[2],date(2026,12,18))
+        with patch.object(e,'history',return_value=pd.DataFrame({'Close':[10]},index=[date(2026,12,11)])):
+            self.assertEqual(e.resolve_collection_session(date(2026,12,13),actual,today,log.append),date(2026,12,11))
         with self.assertRaisesRegex(ValueError,'Future date'):
             e.resolve_collection_session(date(2026,12,22),actual,today,log.append)
     def test_history_no_lookahead(self):
         target=date(2026,7,7); ds=[target-timedelta(days=i) for i in range(400,-2,-1)]; h=pd.DataFrame({'Close':np.arange(len(ds))+100.,'High':np.arange(len(ds))+102.,'Low':np.arange(len(ds))+98.,'Volume':100,'Dividends':.01},index=ds); m=e.close_history(h,target)
         self.assertEqual(m['Price'],500); self.assertAlmostEqual(m['Change'],500/499-1); self.assertAlmostEqual(m['Perf Week'],500/495-1); self.assertAlmostEqual(m['Dividend Yield'],365*.01/500); self.assertEqual(m['52W High'],502)
         with self.assertRaises(RuntimeError): e.close_history(h.loc[h.index<target],target)
+    def test_historical_prices_and_exact_archive(self):
+        target=date(2026,12,17); actual=date(2026,12,18)
+        ds=[target-timedelta(days=i) for i in range(400,-1,-1)]
+        h=pd.DataFrame({'Close':np.arange(len(ds))+100.,'High':np.arange(len(ds))+102.,'Low':np.arange(len(ds))+98.,'Volume':100,'Dividends':0.},index=ds)
+        universe={'retrieved_at':'test','sources':{},'rows':[{'Ticker':f'T{i}','Yahoo Symbol':f'T{i}','Company':f'Test {i}','Exchange':'NASDAQ'} for i in range(3)]}
+        with tempfile.TemporaryDirectory() as tmp,patch.object(e,'CACHE',Path(tmp)),patch.object(e,'latest_session',return_value=actual),patch.object(e,'history',return_value=h) as hist,patch.object(e.yf,'Ticker',side_effect=AssertionError('Current fundamentals must not be queried')) as vendor:
+            archive=Path(tmp)/str(target); e.atomic_json(archive/'universe.json',universe)
+            db=archive/'checkpoint.jsonl'; archived={**universe['rows'][0],**e.close_history(h,target),'Target Date':str(target),'price_ok':True,'fund_ok':True,'EPS':2.,'Fundamental source':'Yahoo Finance'}
+            wrong={**archived,'Ticker':'T2','Yahoo Symbol':'T2','Target Date':str(actual),'EPS':999.}
+            db.write_text(json.dumps(archived)+'\n'+json.dumps(wrong)+'\n',encoding='utf-8'); before=db.read_bytes()
+            df,meta=e.collect(target,delay=.2,workers=2,log=lambda x:None,historical_financials='archived')
+            self.assertTrue(meta['historical']); self.assertEqual(meta['session'],str(target)); self.assertTrue(meta['price_complete']); self.assertFalse(meta['complete']); self.assertEqual(meta['fund_ok'],1); self.assertEqual(meta['price_ok'],3)
+            self.assertEqual(df.loc[df.Ticker=='T0','EPS'].iloc[0],2.); self.assertTrue(df.loc[df.Ticker!='T0','EPS'].isna().all()); self.assertEqual(db.read_bytes(),before)
+            self.assertTrue((Path(tmp)/'historical_prices'/str(target)/'checkpoint.jsonl').is_file()); self.assertEqual(hist.call_count,3)
+            df,meta=e.collect(target,delay=.2,workers=2,log=lambda x:None,historical_financials='archived'); self.assertEqual(hist.call_count,4); self.assertEqual(meta['cache_hits'],3); vendor.assert_not_called()
+    def test_historical_current_universe_without_archive(self):
+        target=date(2026,12,17); actual=date(2026,12,18); h=pd.DataFrame({'Close':[100.,101.]},index=[target-timedelta(days=1),target])
+        universe={'retrieved_at':'test','sources':{},'rows':[{'Ticker':'T0','Yahoo Symbol':'T0','Company':'Test','Exchange':'NASDAQ'}]}
+        with tempfile.TemporaryDirectory() as tmp,patch.object(e,'CACHE',Path(tmp)),patch.object(e,'latest_session',return_value=actual),patch.object(e,'history',return_value=h),patch.object(e.yf,'Ticker',side_effect=AssertionError('No historical quote snapshot')):
+            e.atomic_json(Path(tmp)/'latest_universe.json',universe)
+            df,meta=e.collect(target,delay=.2,log=lambda x:None,historical_financials='archived'); self.assertIn('survivorship bias',meta['universe_basis']); self.assertEqual(meta['fund_ok'],0); self.assertEqual(meta['price_ok'],1); self.assertFalse(meta['complete']); self.assertTrue(df['Change'].notna().all())
+    def test_historical_yahoo_latest_reuses_price_only(self):
+        target=date(2026,12,17); actual=date(2026,12,18); h=pd.DataFrame({'Close':[100.,102.]},index=[target-timedelta(days=1),target])
+        listing={'Ticker':'T0','Yahoo Symbol':'T0','Company':'Test','Exchange':'NASDAQ'}; universe={'retrieved_at':'test','sources':{},'rows':[listing],'historical_universe_basis':'current listing proxy'}
+        info={'quoteType':'EQUITY','currency':'USD','financialCurrency':'USD','beta':1.35,'trailingEps':4,'returnOnEquity':.21,'returnOnAssets':.12,'sharesOutstanding':100,'totalRevenue':500,'netIncomeToCommon':50,'freeCashflow':20}
+        class Provider:
+            def __init__(self,s): self.s=s
+            def get_info(self): return info
+        with tempfile.TemporaryDirectory() as tmp,patch.object(e,'CACHE',Path(tmp)),patch.object(e,'latest_session',return_value=actual),patch.object(e,'history',return_value=h) as hist,patch.object(e.yf,'Ticker',Provider):
+            price_session=Path(tmp)/'historical_prices'/str(target); e.atomic_json(price_session/'universe.json',universe); prior={**listing,**e.close_history(h,target),'Target Date':str(target),'price_ok':True,'fund_ok':False,'EPS':999.,'Price source':'Yahoo Finance'}
+            cp=price_session/'checkpoint.jsonl'; cp.write_text(json.dumps(prior)+'\n',encoding='utf-8'); before=cp.read_bytes()
+            df,meta=e.collect(target,delay=.2,log=lambda x:None)
+            row=df.iloc[0]; self.assertEqual(row['Beta'],1.35); self.assertAlmostEqual(row['P/E'],25.5); self.assertEqual(row['EPS'],4); self.assertEqual(row['ROE'],.21); self.assertEqual(row['ROI'],.12); self.assertEqual(row['Price'],102.); self.assertTrue(row['Price cache reused']); self.assertIn('latest snapshot',row['Fundamental source']); self.assertTrue(row['Fundamental fetched at'])
+            self.assertEqual(meta['historical_financials'],'latest'); self.assertFalse(meta['complete']); self.assertTrue(meta['collection_complete']); self.assertEqual(meta['provider_calls'],1); self.assertEqual(meta['key_financial_coverage']['Beta'],1); self.assertEqual(meta['key_financial_coverage']['P/E'],1); self.assertEqual(cp.read_bytes(),before); self.assertEqual(hist.call_count,1)
+            self.assertTrue((Path(tmp)/'historical_latest'/str(target)/str(actual)/'checkpoint.jsonl').exists())
+            df,meta=e.collect(target,delay=.2,log=lambda x:None); self.assertEqual(meta['provider_calls'],0); self.assertEqual(meta['cache_hits'],1)
+    def test_yahoo_vendor_per_fallback_and_negative_eps(self):
+        r=e.fundamentals({'currency':'USD','financialCurrency':'USD','trailingPE':18.,'forwardPE':16.,'marketCap':1000.,'beta':.8,'returnOnEquity':.3,'returnOnAssets':.1},100.)
+        self.assertEqual(r['P/E'],18.); self.assertEqual(r['Forward P/E'],16.); self.assertEqual(r['Market Cap'],1000.); self.assertIn('Yahoo snapshot trailingPE',r['Valuation basis']); self.assertEqual(r['Beta'],.8); self.assertEqual(r['ROE'],.3); self.assertEqual(r['ROI'],.1)
+        r=e.fundamentals({'currency':'USD','financialCurrency':'USD','trailingEps':-1.,'trailingPE':18.},100.); self.assertIsNone(r['P/E'])
+    def test_yahoo_peg_fallback(self):
+        r=e.fundamentals({'trailingPegRatio':None,'pegRatio':3.71},100.)
+        self.assertEqual(r['PEG'],3.71); self.assertIn('provider methodology',r['Valuation basis'])
+        r=e.fundamentals({'trailingPegRatio':2.2,'pegRatio':3.71},100.)
+        self.assertEqual(r['PEG'],2.2); self.assertIn('Yahoo snapshot trailingPegRatio',r['Valuation basis'])
+        self.assertIsNone(e.fundamentals({},100.)['PEG'])
+    def test_historical_price_only_reports(self):
+        with tempfile.TemporaryDirectory() as tmp,patch.object(e,'RESULTS',Path(tmp)):
+            frame=pd.DataFrame({'Ticker':[f'T{i}' for i in range(8)],'Company':['Test']*8,'Price':np.arange(8)+10.,'Change':np.arange(8)*.001,'price_ok':True,'fund_ok':False})
+            meta={'mode':'historical reconstruction','historical':True,'historical_note':'저장 재무 없음','universe_basis':'current listing proxy','session':'2026-12-17','universe_count':8,'selected_count':8,'price_ok':8,'fund_ok':0,'created_at':e.now_iso(),'complete':False,'source':'synthetic test','paused_reason':''}
+            result=e.run_reports(frame,meta,0,5,False,lambda x:None); folder=Path(result['folder'])
+            wb=load_workbook(folder/result['files'][0],read_only=True,data_only=True); rows=list(wb['Screener'].iter_rows(values_only=True)); header=list(rows[0]); self.assertIsNone(rows[1][header.index('EPS')]); self.assertEqual(rows[1][header.index('Price')],10); wb.close()
+            report=(folder/result['files'][1]).read_text(encoding='utf-8'); self.assertIn('저장 재무 없음',report)
+            explorer=(folder/result['files'][3]).read_text(encoding='utf-8'); payload=json.loads(re.search(r'<script id="payload" type="application/json">(.*?)</script>',explorer).group(1)); self.assertIsNone(payload['rows'][0]['EPS']); self.assertEqual(payload['meta']['historical_note'],'저장 재무 없음')
     def test_collection_resume_on_rate_limit(self):
         target=date(2026,7,7); ds=[target-timedelta(days=i) for i in range(400,-1,-1)]; h=pd.DataFrame({'Close':np.arange(len(ds))+100.,'High':np.arange(len(ds))+102.,'Low':np.arange(len(ds))+98.,'Volume':100,'Dividends':0.},index=ds)
         universe={'retrieved_at':'test','sources':{},'rows':[{'Ticker':f'T{i}','Yahoo Symbol':f'T{i}','Company':f'Test {i}','Exchange':'NASDAQ'} for i in range(3)]}

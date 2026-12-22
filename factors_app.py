@@ -56,12 +56,20 @@ def execute(options):
             log(f'Import {path.name}'); original,meta=engine.load_excel(path,target)
         else:
             delay=float(options.get('delay',0.6)); workers=options.get('workers',3)
-            log('Confirming most recent completed US trading session…'); original,meta=engine.collect(target,limit,delay,log,progress,STOP.is_set,workers=workers)
+            log('Confirming most recent completed US trading session…'); original,meta=engine.collect(target,limit,delay,log,progress,STOP.is_set,workers=workers,historical_financials=options.get('historical_financials','latest'))
         if 'Change' not in original or original['Change'].notna().sum()==0: raise RuntimeError('No valid target-session changes; no misleading empty reports generated. Check log and resume/import.')
         with LOCK: STATE['message']='Generating Excel and HTML reports'
         result=engine.run_reports(original,meta,trim,min_n,not options.get('offline',False),log)
-        status='done' if meta.get('complete') or options['mode']=='import' else 'partial'
-        with LOCK: STATE.update(status=status,message='Reports generated' if status=='done' else 'Partial reports; resume collection to improve coverage',result=result)
+        status='done' if meta.get('complete') or meta.get('collection_complete') or options['mode']=='import' else 'partial'
+        message='Reports generated' if status=='done' else 'Partial reports; resume collection to improve coverage'
+        if meta.get('historical'):
+            if meta.get('historical_financials')=='latest':
+                message=f'기준일 {meta["session"]} 시세 {meta["price_ok"]}/{meta["selected_count"]}, Yahoo 최신 재무 {meta["fund_ok"]}/{meta["selected_count"]}. 과거 시세와 현재 재무를 결합한 근사 분석입니다.'
+            else: message=f'과거 거래일 {meta["session"]} 분석 완료: 시세 {meta["price_ok"]}/{meta["selected_count"]}, 당시 저장 재무 {meta["fund_ok"]}/{meta["selected_count"]}. 현재 재무정보는 소급하지 않았습니다.'
+            coverage=meta.get('key_financial_coverage',{})
+            if coverage: message+=' 핵심 지표: '+', '.join(f'{k} {coverage[k]}/{meta["selected_count"]}' for k in ('Beta','P/E','EPS','ROE','ROI') if k in coverage)
+            if meta.get('paused_reason'): message+=' 수집이 중단되었습니다. 재개하면 미완료 종목을 수집합니다.'
+        with LOCK: STATE.update(status=status,message=message,result=result)
         log('Saved results to '+result['folder'])
     except Exception as exc:
         log(f'ERROR: {exc}'); log(traceback.format_exc());
@@ -144,14 +152,14 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     parser=argparse.ArgumentParser(description='Factors')
-    parser.add_argument('--collect',action='store_true'); parser.add_argument('--import-xlsx',type=Path); parser.add_argument('--date'); parser.add_argument('--limit',type=int,default=20,help='Number of stocks, 0 for all'); parser.add_argument('--delay',type=float,default=0.6); parser.add_argument('--workers',type=int,default=3,choices=range(1,5)); parser.add_argument('--trim',type=float,default=1.5); parser.add_argument('--min-n',type=int,default=None); parser.add_argument('--offline-news',action='store_true'); parser.add_argument('--port',type=int,default=8786); parser.add_argument('--no-browser',action='store_true'); args=parser.parse_args()
+    parser.add_argument('--collect',action='store_true'); parser.add_argument('--import-xlsx',type=Path); parser.add_argument('--date'); parser.add_argument('--limit',type=int,default=20,help='Number of stocks, 0 for all'); parser.add_argument('--delay',type=float,default=0.6); parser.add_argument('--workers',type=int,default=3,choices=range(1,5)); parser.add_argument('--trim',type=float,default=1.5); parser.add_argument('--min-n',type=int,default=None); parser.add_argument('--historical-financials',choices=('latest','archived'),default='latest',help='For a past date: latest Yahoo snapshot (approximation) or exact-session archive only'); parser.add_argument('--offline-news',action='store_true'); parser.add_argument('--port',type=int,default=8786); parser.add_argument('--no-browser',action='store_true'); args=parser.parse_args()
     if args.collect or args.import_xlsx:
         new_run_log(); target=date.fromisoformat(args.date) if args.date else None
         min_n=args.min_n if args.min_n is not None else (10 if args.collect and args.limit else 30)
         try:
             log(f'Factors v{engine.VERSION} | CLI | min_n={min_n} | log={STATE["log_file"]}')
             if args.import_xlsx: original,meta=engine.load_excel(args.import_xlsx,target)
-            else: original,meta=engine.collect(target,args.limit,args.delay,log,workers=args.workers)
+            else: original,meta=engine.collect(target,args.limit,args.delay,log,workers=args.workers,historical_financials=args.historical_financials)
             if 'Change' not in original or original['Change'].notna().sum()==0: raise RuntimeError('No usable target-session price data.')
             print(json.dumps(engine.run_reports(original,meta,args.trim/100,min_n,not args.offline_news,log),ensure_ascii=False,indent=2)); return
         except Exception as exc:

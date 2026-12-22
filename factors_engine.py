@@ -29,7 +29,7 @@ from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
-VERSION = '0.2.0'
+VERSION = '0.2.2'
 ROOT = Path(__file__).resolve().parent
 RESULTS = ROOT / 'results'
 CACHE = ROOT / 'cache'
@@ -42,7 +42,9 @@ BIG = {'Market Cap','Volume','Revenue','Net Income','FCF','Shares Outstanding'}
 SOURCE_URLS = ['https://www.nasdaqtrader.com/dynamic/SymDir/nasdaqlisted.txt','https://www.nasdaqtrader.com/dynamic/SymDir/otherlisted.txt']
 INDEXES = {'Dow Jones':'^DJI','S&P 500':'^GSPC','Nasdaq Composite':'^IXIC','Russell 2000':'^RUT'}
 INFO_KEYS = {'ROE':'returnOnEquity','ROI':'returnOnAssets','Gross Margin':'grossMargins','Oper Margin':'operatingMargins','Profit Margin':'profitMargins','EPS':'trailingEps','PEG':'trailingPegRatio','P/B':'priceToBook','Debt/Equity':'debtToEquity','Current Ratio':'currentRatio','Revenue':'totalRevenue','Net Income':'netIncomeToCommon','Beta':'beta','FCF':'freeCashflow','Shares Outstanding':'sharesOutstanding'}
-DEFINITIONS = {'Price':'Completed regular-session close (USD), Yahoo split-adjusted price series, no dividend adjustment','Change':'Target session close / previous trading session close - 1','Volume':'Target-session volume, shares','Perf Week':'Latest close / close 5 prior trading sessions - 1','Perf Month':'21 prior sessions','Perf Quart':'63 prior sessions','Perf Half':'126 prior sessions','Perf Year':'252 prior sessions','Perf YTD':'Latest close / last close of previous calendar year - 1','ROI':'ROA proxy (Yahoo returnOnAssets), not ROIC; explicitly labeled proxy','ROE':'Yahoo returnOnEquity, decimal','Beta':'Yahoo reported beta (provider definition); no substitute estimation','Dividend Yield':'Trailing 365-day cash distributions per share / target close, decimal; zero only if history contains dividend field and complete 365-day coverage','Market Cap':'Target close × provider current shares outstanding; timing approximation','P/E':'Target close / positive trailing EPS','Forward P/E':'Target close / positive forward EPS','P/B':'Target close / positive current book value per share when available; else Yahoo priceToBook','PEG':'Yahoo trailingPegRatio, latest snapshot','Debt/Equity':'Yahoo reported percentage points, e.g. 49.73 = 49.73%','52W High':'Highest daily High in last 365 calendar days','52W Low':'Lowest daily Low in last 365 calendar days','Revenue':'Latest vendor trailing revenue, USD if financial currency USD','Net Income':'Latest vendor net income to common, USD if financial currency USD','FCF':'Latest vendor free cash flow, USD if financial currency USD','Shares Outstanding':'Current vendor snapshot, shares; timing approximation'}
+PRICE_FIELDS = ['Price','Change','Volume','Perf Week','Perf Month','Perf Quart','Perf Half','Perf Year','Perf YTD','52W High','52W Low','Dividend Yield','price_ok','Price fetched at','Price source']
+KEY_FINANCIALS = ['Beta','P/E','EPS','ROE','ROI','P/B','Market Cap','Revenue','Net Income','FCF','Forward P/E','PEG']
+DEFINITIONS = {'Price':'Completed regular-session close (USD), Yahoo split-adjusted price series, no dividend adjustment','Change':'Target session close / previous trading session close - 1','Volume':'Target-session volume, shares','Perf Week':'Latest close / close 5 prior trading sessions - 1','Perf Month':'21 prior sessions','Perf Quart':'63 prior sessions','Perf Half':'126 prior sessions','Perf Year':'252 prior sessions','Perf YTD':'Latest close / last close of previous calendar year - 1','ROI':'ROA proxy (Yahoo returnOnAssets), not ROIC; explicitly labeled proxy','ROE':'Yahoo returnOnEquity, decimal','Beta':'Yahoo reported beta (provider definition); no substitute estimation','Dividend Yield':'Trailing 365-day cash distributions per share / target close, decimal; zero only if history contains dividend field and complete 365-day coverage','Market Cap':'Target close × provider current shares outstanding; fallback Yahoo snapshot marketCap; timing approximation','P/E':'Target close / positive trailing EPS; if EPS unavailable, positive Yahoo trailingPE snapshot fallback (audit records basis)','Forward P/E':'Target close / positive forward EPS; if unavailable, positive Yahoo forwardPE snapshot fallback','P/B':'Target close / positive current book value per share when available; else Yahoo priceToBook','PEG':'Yahoo trailingPegRatio; fallback pegRatio (provider methodology), latest snapshot; audit records field','Debt/Equity':'Yahoo reported percentage points, e.g. 49.73 = 49.73%','52W High':'Highest daily High in last 365 calendar days','52W Low':'Lowest daily Low in last 365 calendar days','Revenue':'Latest vendor trailing revenue, USD if financial currency USD','Net Income':'Latest vendor net income to common, USD if financial currency USD','FCF':'Latest vendor free cash flow, USD if financial currency USD','Shares Outstanding':'Current vendor snapshot, shares; timing approximation'}
 
 def now_iso(): return datetime.now(timezone.utc).isoformat(timespec='seconds')
 def esc(v): return html.escape(str(v if v is not None else ''), quote=True)
@@ -137,13 +139,31 @@ def fundamentals(info,price):
         for c in ('Revenue','Net Income','FCF'): result[c]=None
     for c,k in [('Sector','sector'),('Industry','industry'),('Country','country')]: result[c]=info.get(k) or None
     if result['Country'] in ('United States','United States of America'): result['Country']='USA'
-    p=price; shares=result['Shares Outstanding']; eps=result['EPS']; feps=number(info.get('forwardEps')); book=number(info.get('bookValue'))
+    p=number(price); shares=result['Shares Outstanding']; eps=result['EPS']; feps=number(info.get('forwardEps')); book=number(info.get('bookValue'))
+    basis={}
+    # Yahoo sometimes supplies pegRatio while trailingPegRatio is absent.
+    # Preserve provider values and identify the field rather than manufacturing a ratio.
+    if result['PEG'] is not None: basis['PEG']='Yahoo snapshot trailingPegRatio'
+    elif (peg:=number(info.get('pegRatio'))) is not None:
+        result['PEG']=peg; basis['PEG']='Yahoo snapshot pegRatio (provider methodology; not trailingPegRatio)'
     # EPS/book value in non-USD financial currency can be incomparable with USD share price.
-    if info.get('currency') not in ('USD',None) or info.get('financialCurrency') not in ('USD',None): eps=feps=book=None; result['EPS']=None
-    result['Market Cap']=p*shares if p is not None and shares is not None and shares>0 else None
-    result['P/E']=p/eps if p is not None and eps is not None and eps>0 else None
-    result['Forward P/E']=p/feps if p is not None and feps is not None and feps>0 else None
-    if p is not None and book is not None and book>0: result['P/B']=p/book
+    comparable=info.get('currency') in ('USD',None) and info.get('financialCurrency') in ('USD',None)
+    if not comparable: eps=feps=book=None; result['EPS']=None
+    result['Market Cap']=p*shares if p is not None and shares is not None and shares>0 and info.get('currency') in ('USD',None) else None
+    if result['Market Cap'] is not None: basis['Market Cap']='target close * current shares'
+    elif info.get('currency') in ('USD',None) and (cap:=number(info.get('marketCap'))) is not None and cap>0:
+        result['Market Cap']=cap; basis['Market Cap']='Yahoo snapshot marketCap'
+    for key,denom,raw in [('P/E',eps,'trailingPE'),('Forward P/E',feps,'forwardPE')]:
+        result[key]=None
+        if comparable and denom is not None and denom>0 and p is not None and p>0:
+            result[key]=p/denom; basis[key]='target close / latest EPS'
+        elif comparable and (denom is None or (p is None and denom>0)):
+            q=number(info.get(raw))
+            if q is not None and q>0:
+                result[key]=q; basis[key]='Yahoo snapshot '+raw+' (not target-date recalculated)'
+    if p is not None and book is not None and book>0: result['P/B']=p/book; basis['P/B']='target close / latest book value per share'
+    elif result['P/B'] is not None: basis['P/B']='Yahoo snapshot priceToBook'
+    result['Valuation basis']=json.dumps(basis,ensure_ascii=False)
     return result
 
 def rate_error(e): return any(t in str(e).lower() for t in ('429','rate limit','too many requests','ratelimit'))
@@ -175,11 +195,28 @@ def resolve_collection_session(requested,actual,today,log=print):
     if requested>actual:
         log(f'NOTICE: Requested date {requested} has no completed US session yet; using {actual}.')
         return actual
-    raise ValueError(f'Historical date {requested} requires an archived workbook. Latest completed US session: {actual}. Current fundamentals must not be backdated.')
+    # Resolve old holidays/weekends against observed trading bars, not today's date.
+    h=history('SPY',requested-timedelta(days=15),requested+timedelta(days=1))
+    eligible=[d for d in h.index if d<=requested and d<=actual]
+    if not eligible: raise RuntimeError(f'No historical US trading session confirmed on or before {requested}.')
+    resolved=max(eligible)
+    if resolved!=requested: log(f'NOTICE: Requested date {requested} was not a trading session; using {resolved}.')
+    return resolved
 
-def collect(target=None,limit=0,delay=1.0,log=print,progress=lambda *a:None,stop=lambda:False,refresh=True,workers=1):
+def read_checkpoint(path,log=print):
+    states={}
+    if path.is_file():
+        with path.open(encoding='utf-8') as f:
+            for line in f:
+                try:
+                    item=json.loads(line); states[item['Ticker']]=item
+                except (ValueError,KeyError,TypeError): log('Skipped incomplete checkpoint record')
+    return states
+
+def collect(target=None,limit=0,delay=1.0,log=print,progress=lambda *a:None,stop=lambda:False,refresh=True,workers=1,historical_financials='latest'):
     select_universe([],limit)
     if isinstance(workers,bool) or not isinstance(workers,int) or not 1<=workers<=4: raise ValueError('Workers must be 1–4.')
+    if historical_financials not in ('latest','archived'): raise ValueError('Historical financials mode must be latest or archived.')
     started=time.monotonic()
     if not math.isfinite(float(delay)) or float(delay)<.2: raise ValueError('Request delay must be at least 0.2 seconds.')
     log(f'Collection request: {"ALL" if limit==0 else limit} | delay={float(delay):g}s | date={target or "latest completed US session"}')
@@ -187,24 +224,46 @@ def collect(target=None,limit=0,delay=1.0,log=print,progress=lambda *a:None,stop
     actual=latest_session()
     target=resolve_collection_session(requested,actual,datetime.now(KST).date(),log)
     log(f'Confirmed trading session: {target}')
-    session=CACHE/target.isoformat(); session.mkdir(parents=True,exist_ok=True)
+    historical=target<actual
+    hybrid=historical and historical_financials=='latest'
+    archived_session=CACHE/target.isoformat()
+    price_session=CACHE/'historical_prices'/target.isoformat()
+    # Historical reconstructions never overwrite or contaminate the original live snapshot.
+    session=(CACHE/'historical_latest'/target.isoformat()/actual.isoformat() if hybrid else price_session) if historical else archived_session
+    session.mkdir(parents=True,exist_ok=True)
     uvpath=session/'universe.json'
+    universe_basis='session snapshot'
     if uvpath.exists():
         universe=read_json(uvpath); log('Resume: using frozen universe for this market session.')
+        universe_basis=universe.get('historical_universe_basis','frozen historical reconstruction' if historical else 'session snapshot')
     else:
-        universe=refresh_universe(log) if refresh else read_json(CACHE/'latest_universe.json')
+        if historical:
+            universe=read_json(archived_session/'universe.json')
+            if universe: universe_basis='archived session listing'
+            else:
+                universe=read_json(price_session/'universe.json')
+                if universe: universe_basis=universe.get('historical_universe_basis','frozen historical reconstruction')
+                else:
+                    universe=read_json(CACHE/'latest_universe.json')
+                    if not universe and refresh: universe=refresh_universe(log)
+                    universe_basis='current listing proxy; survivorship bias possible'
+            if universe: universe=dict(universe,historical_universe_basis=universe_basis)
+        else: universe=refresh_universe(log) if refresh else read_json(CACHE/'latest_universe.json')
         if not universe: raise RuntimeError('No listing snapshot')
         atomic_json(uvpath,universe)
     rows=universe['rows']; selected=select_universe(rows,limit)
-    total=len(selected); db=session/'checkpoint.jsonl'; states={}
+    total=len(selected); db=session/'checkpoint.jsonl'; states=read_checkpoint(db,log)
+    archive=read_checkpoint(archived_session/'checkpoint.jsonl',log) if historical else {}
+    historical_price_cache=read_checkpoint(price_session/'checkpoint.jsonl',log) if hybrid else {}
+    if historical:
+        if hybrid:
+            log(f'YAHOO LATEST SNAPSHOT MODE: prices={target}; fundamentals=latest query snapshot (latest completed session {actual}). Approximate mixed-date analysis, NOT point-in-time backtest.')
+            log(f'Reusable historical prices: {len(historical_price_cache)} records. Current financials are stored separately from historical archives.')
+        else: log('HISTORICAL MODE: fetching target-session prices; only exact-session archived fundamentals are used. Current financial snapshots are never backdated.')
+        log(f'Historical universe: {universe_basis}; archive records: {len(archive)}')
     log(f'Universe: {len(rows):,} | selected: {total:,} | requested: {"ALL" if limit==0 else limit} | checkpoint: {db}')
     if limit and total<limit: log('WARNING: requested count exceeds available listing count; using all available rows.')
     if limit: log('Selected tickers: '+', '.join(x['Ticker'] for x in selected))
-    if db.exists():
-        with db.open(encoding='utf-8') as f:
-            for line in f:
-                try: item=json.loads(line); states[item['Ticker']]=item
-                except (ValueError,KeyError): log('Skipped incomplete checkpoint record')
     # One bounded pool and global request gate; never retry a rate-limited job endlessly.
     state_lock=threading.Lock(); gate=threading.Lock(); halt=threading.Event(); next_request=0.0
     paused_reason=''; consecutive=0; cached=0; processed=0; request_count=0
@@ -227,17 +286,49 @@ def collect(target=None,limit=0,delay=1.0,log=print,progress=lambda *a:None,stop
     def collect_one(i,listing):
         ticker=listing['Ticker']
         with state_lock: prior=dict(states.get(ticker,{}))
+        if historical and not hybrid:
+            archived=archive.get(ticker,{})
+            if (archived.get('Target Date')==str(target) and archived.get('Yahoo Symbol')==listing['Yahoo Symbol']
+                    and archived.get('price_ok') and archived.get('fund_ok')):
+                item=dict(archived)
+                item['Fundamental source']='Exact-session archive: '+str(archived.get('Fundamental source') or 'unknown')
+                item['Input Warning']='Archived session snapshot; exact filing-time availability is not verified.'
+                if item!=prior: save(item)
+                return i,item,'CACHED',None
+            if prior.get('price_ok') and not prior.get('fund_ok'):
+                item=dict(prior,fund_ok=False)
+                item['Fundamental source']='Unavailable: no exact-session archive'
+                item['Input Warning']='Historical price data only; financial snapshot unavailable, not backdated.'
+                if item!=prior: save(item)
+                return i,item,'CACHED',None
+            # If a historical reconstruction contains a previous archived record, never
+            # substitute a current quote or claim a historical filing-time snapshot.
+            if prior.get('price_ok') and prior.get('fund_ok'):
+                return i,prior,'CACHED',None
         if prior.get('price_ok') and prior.get('fund_ok'): return i,prior,'CACHED',None
         item=dict(prior); item.update(listing); item['Target Date']=str(target); item['Errors']=[]; phase='price'
         try:
+            if hybrid and not item.get('price_ok'):
+                # Reuse only timestamped price fields, never the archive's fundamental values.
+                for candidate in (historical_price_cache.get(ticker,{}),archive.get(ticker,{})):
+                    if candidate.get('Target Date')==str(target) and candidate.get('Yahoo Symbol')==listing['Yahoo Symbol'] and candidate.get('price_ok'):
+                        item.update({k:candidate[k] for k in PRICE_FIELDS if k in candidate}); item['Price cache reused']=True; save(item); break
             if not item.get('price_ok'):
                 h=request(lambda:history(listing['Yahoo Symbol'],target-timedelta(days=410),target+timedelta(days=1)))
                 item.update(close_history(h,target)); item['price_ok']=True; item['Price fetched at']=now_iso(); item['Price source']='Yahoo Finance'; save(item)
+            if historical and not hybrid:
+                item['fund_ok']=False
+                item['Fundamental source']='Unavailable: no exact-session archive'
+                item['Input Warning']='Historical price data only; financial snapshot unavailable, not backdated.'
+                save(item)
+                return i,item,'OK',None
             if not item.get('fund_ok'):
                 phase='fundamentals'
                 info=request(lambda:yf.Ticker(listing['Yahoo Symbol']).get_info())
-                if not isinstance(info,dict) or not info or not any(k in info for k in ('sector','quoteType','marketCap','shortName','longName')): raise RuntimeError('Fundamental response empty or invalid')
-                item.update(fundamentals(info,item.get('Price'))); item['Company']=info.get('longName') or info.get('shortName') or item['Company']; item['Quote Type']=info.get('quoteType'); item['Financial currency']=info.get('financialCurrency'); item['fund_ok']=True; item['Fundamental fetched at']=now_iso(); item['Fundamental source']='Yahoo Finance'; save(item)
+                if not isinstance(info,dict) or not info or not any(k in info for k in (*INFO_KEYS.values(),'trailingPE','marketCap','sector','quoteType','shortName','longName')): raise RuntimeError('Fundamental response empty or invalid')
+                item.update(fundamentals(info,item.get('Price'))); item['Company']=info.get('longName') or info.get('shortName') or item['Company']; item['Quote Type']=info.get('quoteType'); item['Financial currency']=info.get('financialCurrency'); item['fund_ok']=True; item['Fundamental fetched at']=now_iso(); item['Fundamental source']='Yahoo Finance latest snapshot' if hybrid else 'Yahoo Finance'; item['Fundamental mode']='latest snapshot (NOT point-in-time)' if hybrid else 'latest completed session snapshot'; item['Fundamental latest session']=str(actual)
+                if hybrid: item['Input Warning']='Selected historical prices + financial snapshot fetched now; look-ahead bias possible. Not exact historical financials.'
+                save(item)
             return i,item,'OK',None
         except Paused:
             return i,item,'PAUSED',None
@@ -275,6 +366,23 @@ def collect(target=None,limit=0,delay=1.0,log=print,progress=lambda *a:None,stop
     for listing in selected:
         state=states.get(listing['Ticker'],listing); output.append(dict(state))
     meta={'mode':'live' if not limit else 'limited test','session':str(target),'requested_session':str(requested) if requested else 'latest completed session','universe_count':len(rows),'selected_count':total,'requested_count':limit if limit else 'ALL','universe_retrieved_at':universe['retrieved_at'],'listing_sources':universe['sources'],'price_ok':sum(bool(x.get('price_ok')) for x in output),'fund_ok':sum(bool(x.get('fund_ok')) for x in output),'paused_reason':paused_reason,'workers':workers,'request_interval_seconds':delay,'provider_calls':request_count,'cache_hits':cached,'elapsed_seconds':round(time.monotonic()-started,3),'collection_completed_at':datetime.now(timezone.utc).isoformat(timespec='microseconds'),'created_at':now_iso(),'source':'Nasdaq Trader symbol directories + Yahoo Finance (yfinance); latest snapshot; research use','complete':not paused_reason and all(x.get('price_ok') and x.get('fund_ok') for x in output)}
+    if historical:
+        meta.update(mode='historical reconstruction'+(' (limited test)' if limit else ''),historical=True,
+                    universe_basis=universe_basis,price_complete=not paused_reason and total>0 and all(x.get('price_ok') for x in output),
+                    source='Yahoo Finance historical daily bars + Nasdaq Trader listing snapshot + exact-session archived fundamentals only',
+                    historical_note='과거 시세는 조회일 기준 분할조정 자료입니다. 재무는 동일 거래일 저장본만 사용하며 공시시점 기준 데이터는 검증하지 못했습니다. 저장본이 없으면 재무항목은 결측입니다. 당시 종목 목록이 없으면 현재 목록을 사용하므로 생존편향이 있을 수 있습니다.')
+        if hybrid:
+            times=sorted(x['Fundamental fetched at'] for x in output if x.get('Fundamental fetched at'))
+            meta.update(mode='historical prices + Yahoo latest financials'+(' (limited test)' if limit else ''),historical_financials='latest',latest_completed_session=str(actual),collection_complete=meta['complete'],complete=False,
+                        financial_snapshot_query_start=times[0] if times else None,financial_snapshot_query_end=times[-1] if times else None,
+                        source='Yahoo Finance target-session prices + latest financial snapshots; mixed dates, not point-in-time',
+                        historical_note='과거 기준일 시세와 현재 조회한 Yahoo 재무 스냅샷을 결합한 근사 분석입니다. BETA·ROE·ROI(ROA 대용)·EPS 등은 조회 시점 값이며, PER 등 가치지표는 기준일 주가와 최신 EPS 등을 결합하거나 Yahoo 조회값을 사용합니다. 당시 재무로 검증되지 않았으므로 백테스트에 사용하면 미래정보 편향이 생길 수 있습니다. 조회일 기준 분할조정 및 현재 종목 목록 사용에 따른 생존편향 가능성도 있습니다.')
+            log(f'Historical coverage: price={meta["price_ok"]}/{total}; Yahoo latest financials={meta["fund_ok"]}/{total}; universe={universe_basis}')
+        else:
+            meta['historical_financials']='archived'
+            log(f'Historical coverage: price={meta["price_ok"]}/{total}; archived financials={meta["fund_ok"]}/{total}; universe={universe_basis}')
+    meta['key_financial_coverage']={k:sum(number(x.get(k)) is not None for x in output) for k in KEY_FINANCIALS}
+    log('Key financial coverage: '+' | '.join(f'{k}={v}/{total}' for k,v in meta['key_financial_coverage'].items()))
     log(f'Collection summary: requested={meta["requested_count"]} | selected={total} | price={meta["price_ok"]}/{total} | fundamentals={meta["fund_ok"]}/{total} | complete={meta["complete"]} | {paused_reason or "finished"}')
     return pd.DataFrame(output),meta
 
@@ -371,7 +479,11 @@ def pair_table(s): return table(['Factor pair','R²','조정 R²','동일표본 
 def report_meta(meta):
     txt=f'기준 거래일 {meta["session"]} · 데이터: {meta["mode"]} · 전체 목록 {meta["universe_count"]:,} / 분석대상 {meta["selected_count"]:,} · 가격확보 {meta["price_ok"]:,} · 재무조회 {meta["fund_ok"]} · 생성 {meta["created_at"]}'
     warning='' if meta.get('complete') else '<div class="note warn">전체 조회 완료로 검증되지 않았습니다. 부분 수집 또는 가져온 자료입니다. '+esc(meta.get('paused_reason',''))+'</div>'
-    if meta.get('mode')=='limited test': warning+='<div class="note warn">제한 수집 테스트: 전체 미국 시장을 대표하지 않습니다. 소표본의 상관관계 및 회귀는 검증 목적으로만 해석하세요.</div>'
+    if 'limited test' in meta.get('mode',''): warning+='<div class="note warn">제한 수집 테스트: 전체 미국 시장을 대표하지 않습니다. 소표본의 상관관계 및 회귀는 검증 목적으로만 해석하세요.</div>'
+    if meta.get('historical'): warning+='<div class="note warn">'+esc(meta.get('historical_note',''))+'<br>종목 목록: '+esc(meta.get('universe_basis',''))+'</div>'
+    if meta.get('historical_financials')=='latest': warning+='<div class="note warn">Yahoo 재무 조회 시각 (UTC): '+esc(meta.get('financial_snapshot_query_start') or '미확보')+' ~ '+esc(meta.get('financial_snapshot_query_end') or '미확보')+' · 조회 당시 최근 완료 거래일: '+esc(meta.get('latest_completed_session',''))+'</div>'
+    if meta.get('key_financial_coverage'):
+        warning+='<div class="note">핵심 지표 확보 수: '+esc(' · '.join(f'{k} {v}/{meta["selected_count"]}' for k,v in meta['key_financial_coverage'].items()))+'</div>'
     if meta.get('import_dividend_flagged'): warning+=f'<div class="note warn">배당수익률 100% 초과 {meta["import_dividend_flagged"]:,}건은 가져온 자료에서 분석 제외. 원자료 값은 보존됩니다.</div>'
     return '<p class="muted">'+esc(txt)+'</p>'+warning
 
@@ -415,7 +527,7 @@ def daily_report(path,df,meta,clean,indices,news):
     body+='</div><div class="note">'+(f'확보된 {n:,}종목 기준 상승 {up:,}, 하락 {down:,}, 보합 {flat:,}. 동일가중 평균 {d.Change.mean():+.2%}, 중앙값 {d.Change.median():+.2%}.' if n else '유효한 당일 주가 데이터 없음.')+'</div>'
     if n:
         sector=d.dropna(subset=['Sector']).groupby('Sector')['Change'].agg(['count','mean','median']).sort_values('mean',ascending=False)
-        body+='<h3>섹터별 등락 (동일가중)</h3>'+table(['섹터','표본','평균','중앙값'],[[esc(k),f'{int(r["count"]):,}',colored(r['mean'],'+.2%'),colored(r['median'],'+.2%')] for k,r in sector.iterrows()])
+        body+='<h3>섹터별 등락 (동일가중)</h3>'+(table(['섹터','표본','평균','중앙값'],[[esc(k),f'{int(r["count"]):,}',colored(r['mean'],'+.2%'),colored(r['median'],'+.2%')] for k,r in sector.iterrows()]) if len(sector) else '<p>섹터 분류 자료가 확보되지 않았습니다.</p>')
         for heading,sub in [('상승 상위',d.nlargest(10,'Change')),('하락 상위',d.nsmallest(10,'Change'))]: body+='<h3>'+heading+'</h3>'+table(['Ticker','기업','섹터','당일 수익률'],[[esc(r.Ticker),esc(r.Company),esc(r.Sector),colored(r.Change,'+.2%')] for r in sub.itertuples()])
     body+='<h3>당일 시장 관련 뉴스</h3>'
     body+=(''.join('<div class="card"><a href="'+esc(x['link'])+'" target="_blank" rel="noopener">'+esc(x['title'])+'</a><div class="muted">'+esc(x['source'])+' • '+esc(x['published'])+'</div></div>' for x in news) if news else '<p>해당 거래일 뉴스가 확보되지 않았습니다. 가격 변동의 원인을 단정하지 않습니다.</p>')
@@ -454,7 +566,7 @@ def export_workbook(path,df,original,meta,clean,raw):
     specs=wb.create_sheet('Metadata'); header(specs,['Property','Value']); specs.column_dimensions['B'].width=100
     for k,v in meta.items(): specs.append([k,cellval(json.dumps(v,ensure_ascii=False) if isinstance(v,(dict,list)) else v)])
     specs.append(['Analysis','Samplewise complete cases; strict interior quantile trim; no imputation']); specs.append(['Source links','https://nasdaqtrader.com/Trader.aspx?id=SymbolDirDefs']); specs.append(['Source links','https://ranaroussi.github.io/yfinance/'])
-    audit=wb.create_sheet('Collection audit'); ac=['Ticker','Yahoo Symbol','Exchange','price_ok','fund_ok','Price fetched at','Fundamental fetched at','Financial currency','Quote Type','Errors','Input Warning','Price source','Fundamental source']; header(audit,ac); audit.column_dimensions['J'].width=65; audit.column_dimensions['K'].width=65
+    audit=wb.create_sheet('Collection audit'); ac=['Ticker','Yahoo Symbol','Exchange','price_ok','fund_ok','Price fetched at','Fundamental fetched at','Financial currency','Quote Type','Errors','Input Warning','Price source','Fundamental source','Fundamental mode','Fundamental latest session','Valuation basis','Price cache reused']; header(audit,ac); audit.column_dimensions['J'].width=65; audit.column_dimensions['K'].width=65; audit.column_dimensions['P'].width=65
     for row in original.reindex(columns=ac).itertuples(index=False,name=None): audit.append([cellval('; '.join(map(str,x)) if isinstance(x,list) else x) for x in row])
     for label,results in [('Clean single',clean[0]),('Clean pairs',clean[1]),('Raw single',raw[0]),('Raw pairs',raw[1])]:
         sheet=wb.create_sheet(label); cols=['Factor 1','Factor 2','Pearson r','R²','Adjusted R²','Incremental R²','Before','N','Intercept','Slope 1','Slope 2','Equation']; header(sheet,cols); sheet.column_dimensions['L'].width=90
@@ -471,7 +583,7 @@ def export_workbook(path,df,original,meta,clean,raw):
 
 def explorer_report(path,df,meta):
     rows=json.loads(df.reindex(columns=COLUMNS[1:]).to_json(orient='records',double_precision=15))
-    data=json.dumps({'rows':rows,'columns':COLUMNS[1:],'factors':FACTORS,'percent':sorted(PERCENT),'meta':{'session':meta['session'],'mode':meta['mode'],'complete':bool(meta.get('complete'))}},ensure_ascii=False,allow_nan=False).replace('<','\\u003c')
+    data=json.dumps({'rows':rows,'columns':COLUMNS[1:],'factors':FACTORS,'percent':sorted(PERCENT),'meta':{'session':meta['session'],'mode':meta['mode'],'complete':bool(meta.get('complete')),'historical_note':meta.get('historical_note',''),'universe_basis':meta.get('universe_basis','')}},ensure_ascii=False,allow_nan=False).replace('<','\\u003c')
     template=(ROOT/'explorer_template.html').read_text(encoding='utf-8')
     path.write_text(template.replace('__FACTORS_DATA__',data),encoding='utf-8')
 

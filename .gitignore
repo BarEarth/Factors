@@ -13,3 +13,5 @@ A_Factors/
 *.xlsx
 *.zip
 *.log
+_backup_*/
+.factors_*

@@ -8,3 +8,24 @@ Date: 2026-12-21 (KST)
 - Live SPY session verification attempted but the execution environment could not resolve Yahoo Finance's host. Real data coverage, provider limits, and full-universe timing still require testing on the user's PC.
 - Source providers are unchanged: NASDAQ Trader symbol listings and Yahoo Finance. No SEC data or paid API is substituted into existing factors.
 - Previous result folders in `results/YYYY-MM-DD/<run>` remain discoverable alongside the new flat folders. No existing results are migrated or deleted.
+
+## Factors v0.2.1 local historical-session fix
+
+Date: 2026-12-21 (KST)
+
+- 14 offline regression tests passed; Python and both browser JavaScript scripts passed syntax checks.
+- Historical dates resolve against observed SPY trading bars. Tests cover holiday normalization, exact-session archive reuse, rejection of a wrong-date archive record, historical price-only cache resume, current-listing fallback, and Excel/HTML report generation with missing financial fields.
+- Historical collections do not request current Yahoo fundamentals. Historical cache is separate from the original session checkpoint. Missing historical financial data remains missing; point-in-time SEC fundamentals have not been implemented.
+- Live historical data coverage and network throughput have not been measured by this local verification.
+
+## Factors v0.2.2 validation
+
+Date: 2026-12-22 (KST)
+
+- 16 offline regression tests passed (14.145 s); Python and both browser JavaScript syntax checks passed. Tests verify historical latest-Yahoo mode, historical-price-only cache reuse, strict archive isolation, per-field coverage, positive provider PER fallback, and no positive PER for negative EPS.
+- Live Yahoo Finance `get_info()` succeeded for AAPL and returned Beta, trailing P/E, trailing EPS, ROE, and ROA.
+- Live historical-price/latest-fundamentals test: target session 2026-12-17, latest completed session 2026-12-21, 10 alphabetical listings. Prices 10/10 (existing historical price cache), Yahoo fundamental responses 10/10, 10 provider calls, 16.358 s. Beta 5/10, P/E 3/10, EPS 5/10, ROE 4/10, ROA proxy 5/10. This sample includes non-operating issuers and insufficient/negative earnings.
+- Separate live representative sample: AAPL, MSFT, NVDA, AMZN, GOOGL, META, AVGO, AMD, JPM, XOM. 10/10 prices and Yahoo fundamental responses. Beta, P/E, EPS, ROE, ROA proxy, market cap, P/B, revenue, net income and forward P/E all 10/10; FCF 9/10; PEG 0/10. 19 provider calls, 22.284 s including date confirmation and one price-cache hit. This is a small test, not full-universe timing or completeness.
+- Both 10-stock runs generated and reopened the Excel workbook with all nine required sheets and generated all three HTML reports (correlation, daily, explorer) using isolated temporary results/cache. The user’s existing 11 protected cache/results/log files were independently compared to pre-update SHA-256 hashes: all matched.
+- Latest Yahoo financials are query-time snapshots, not exact 2026-12-17 fundamentals. The historical strict mode still uses exact-session archives only, and no SEC point-in-time reconstruction is claimed. Missing data and unsupported metrics remain missing rather than imputed.
+- Final PEG follow-up: direct AAPL Yahoo response supplied `pegRatio=3.71` with `trailingPegRatio=None`. The final version uses the reported `pegRatio` as a field-labeled fallback, not a made-up calculation. **17/17 offline regression tests passed** (13.472 s). The repeated 10-stock representative live run obtained Beta, P/E, EPS, ROE, ROA proxy, market cap, P/B, revenue, net income, forward P/E and PEG all **10/10**, FCF 9/10, both price and financial response 10/10. 19 provider calls, 21.893 s. Excel with 9 sheets reopened successfully; three HTML reports generated; 29/29 untrimmed factors and 406/406 untrimmed pairs fit in this small illustrative sample. Real cross-sectional research requires a larger, unbiased sample.

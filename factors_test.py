@@ -23,6 +23,33 @@ def synthetic(n=150):
 
 
 class Tests(unittest.TestCase):
+    def test_index_holdings_parser(self):
+        raw='Fund Holdings as of,"Dec 21, 2026"\n\nTicker,Name,Asset Class\nAAPL,Apple,Equity\nBRK B,Berkshire,Equity\nBRK.B,Duplicate,Equity\nUSD,Cash,Cash\nESZ6,Futures,Futures\n-,Invalid,Equity\n'
+        self.assertEqual(e.parse_index_holdings(raw,2,3),({'AAPL','BRK-B'},'2026-12-21'))
+        with self.assertRaises(RuntimeError): e.parse_index_holdings(raw,3,5)
+        with self.assertRaises(RuntimeError): e.parse_index_holdings(raw.replace('Dec 21, 2026','unknown'),2,3)
+        with self.assertRaises(ValueError): e.validate_universe_scope('../logs')
+    def test_scope_selection_cache_and_fallback(self):
+        from types import SimpleNamespace
+        listing={'retrieved_at':'test','sources':{},'rows':[{'Ticker':'AAPL','Yahoo Symbol':'AAPL','Company':'Apple','Exchange':'NASDAQ'},{'Ticker':'BRK.B','Yahoo Symbol':'BRK-B','Company':'Berkshire','Exchange':'N'},{'Ticker':'OTHER','Yahoo Symbol':'OTHER','Company':'Other','Exchange':'NASDAQ'}]}
+        raw='Fund Holdings as of,"Dec 21, 2026"\nTicker,Name,Asset Class\nAAPL,Apple,Equity\nBRK B,Berkshire,Equity\nUSD,Cash,Cash\n'
+        with tempfile.TemporaryDirectory() as tmp,patch.object(e,'CACHE',Path(tmp)),patch.object(e,'refresh_universe',return_value=listing),patch.dict(e.INDEX_HOLDINGS,{'sp500':('IVV','test',2,3)}),patch.object(e,'http_get',return_value=SimpleNamespace(text=raw)) as get:
+            original=Path(tmp)/'latest_universe.json'; e.atomic_json(original,listing); before=original.read_bytes()
+            u=e.refresh_scoped_universe('sp500',lambda s:None); self.assertEqual([r['Ticker'] for r in u['rows']],['AAPL','BRK.B']); self.assertEqual(u['membership_as_of'],'2026-12-21'); self.assertEqual(original.read_bytes(),before)
+            get.side_effect=RuntimeError('network unavailable'); u=e.refresh_scoped_universe('sp500',lambda s:None); self.assertTrue(u['membership_cached']); self.assertEqual(len(u['rows']),2)
+            with self.assertRaisesRegex(RuntimeError,'no validated scope cache'): e.refresh_scoped_universe('nasdaq100',lambda s:None)
+    def test_scoped_collection_isolation(self):
+        target=date(2026,12,18); h=pd.DataFrame({'Close':[100.,102.]},index=[target-timedelta(days=1),target]); listing={'Ticker':'AAPL','Yahoo Symbol':'AAPL','Company':'Apple','Exchange':'NASDAQ'}
+        class Provider:
+            def get_info(self): return {'beta':1.2,'trailingEps':2.0,'quoteType':'EQUITY'}
+        with tempfile.TemporaryDirectory() as tmp,patch.object(e,'CACHE',Path(tmp)),patch.object(e,'latest_session',return_value=target),patch.object(e,'history',return_value=h),patch.object(e.yf,'Ticker',return_value=Provider()):
+            base={'retrieved_at':'test','sources':{},'rows':[listing]}; allpath=Path(tmp)/str(target)/'universe.json'; e.atomic_json(allpath,base); before=allpath.read_bytes()
+            for scope in ('sp500','nasdaq100','russell2000','nasdaq'):
+                root=e.universe_root(scope); e.atomic_json(root/'latest_universe.json',dict(base,universe_scope=scope,membership_source='test',membership_as_of='2026-12-17',membership_note='ETF proxy',membership_raw_count=1,membership_matched_count=1))
+                df,meta=e.collect(target,delay=.2,refresh=False,log=lambda s:None,universe_scope=scope)
+                self.assertEqual(meta['universe_scope'],scope); self.assertEqual(len(df),1); self.assertEqual(meta['fund_ok'],1); self.assertTrue((root/str(target)/'checkpoint.jsonl').exists()); self.assertIn('다릅니다',meta['membership_note']); self.assertIn(e.esc(e.UNIVERSE_LABELS[scope]),e.report_meta(meta))
+                self.assertEqual(e.collect(target,delay=.2,refresh=False,log=lambda s:None,universe_scope=scope)[1]['cache_hits'],1)
+            self.assertEqual(allpath.read_bytes(),before); self.assertFalse((allpath.parent/'checkpoint.jsonl').exists())
     def test_source_schema(self):
         self.assertEqual(len(e.COLUMNS),36); self.assertEqual(len(e.FACTORS),29)
         self.assertEqual(e.parse_num('35.89B'),35.89e9); self.assertAlmostEqual(e.parse_num('-1.92%'),-.0192); self.assertIsNone(e.parse_num('N/A'))

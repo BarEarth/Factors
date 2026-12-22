@@ -56,7 +56,7 @@ def execute(options):
             log(f'Import {path.name}'); original,meta=engine.load_excel(path,target)
         else:
             delay=float(options.get('delay',0.6)); workers=options.get('workers',3)
-            log('Confirming most recent completed US trading session…'); original,meta=engine.collect(target,limit,delay,log,progress,STOP.is_set,workers=workers,historical_financials=options.get('historical_financials','latest'))
+            log('Confirming most recent completed US trading session…'); original,meta=engine.collect(target,limit,delay,log,progress,STOP.is_set,workers=workers,historical_financials=options.get('historical_financials','latest'),universe_scope=options.get('universe','all'))
         if 'Change' not in original or original['Change'].notna().sum()==0: raise RuntimeError('No valid target-session changes; no misleading empty reports generated. Check log and resume/import.')
         with LOCK: STATE['message']='Generating Excel and HTML reports'
         result=engine.run_reports(original,meta,trim,min_n,not options.get('offline',False),log)
@@ -78,7 +78,8 @@ def execute(options):
 def start_job(options):
     with LOCK:
         if STATE['status']=='running': return False
-        if options.get('mode')=='live': engine.select_universe([],options.get('limit',20))
+        if options.get('mode')=='live':
+            engine.select_universe([],options.get('limit',20)); engine.validate_universe_scope(options.get('universe','all'))
         new_run_log(); STOP.clear(); STATE.update(status='running',message='Preparing',current=0,total=0,ticker='',logs=[],result=None)
         threading.Thread(target=execute,args=(options,),daemon=True).start()
         return True
@@ -152,14 +153,14 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     parser=argparse.ArgumentParser(description='Factors')
-    parser.add_argument('--collect',action='store_true'); parser.add_argument('--import-xlsx',type=Path); parser.add_argument('--date'); parser.add_argument('--limit',type=int,default=20,help='Number of stocks, 0 for all'); parser.add_argument('--delay',type=float,default=0.6); parser.add_argument('--workers',type=int,default=3,choices=range(1,5)); parser.add_argument('--trim',type=float,default=1.5); parser.add_argument('--min-n',type=int,default=None); parser.add_argument('--historical-financials',choices=('latest','archived'),default='latest',help='For a past date: latest Yahoo snapshot (approximation) or exact-session archive only'); parser.add_argument('--offline-news',action='store_true'); parser.add_argument('--port',type=int,default=8786); parser.add_argument('--no-browser',action='store_true'); args=parser.parse_args()
+    parser.add_argument('--collect',action='store_true'); parser.add_argument('--import-xlsx',type=Path); parser.add_argument('--date'); parser.add_argument('--limit',type=int,default=20,help='Number of stocks, 0 for all'); parser.add_argument('--universe',choices=tuple(engine.UNIVERSE_LABELS),default='all',help='Collection universe'); parser.add_argument('--delay',type=float,default=0.6); parser.add_argument('--workers',type=int,default=3,choices=range(1,5)); parser.add_argument('--trim',type=float,default=1.5); parser.add_argument('--min-n',type=int,default=None); parser.add_argument('--historical-financials',choices=('latest','archived'),default='latest',help='For a past date: latest Yahoo snapshot (approximation) or exact-session archive only'); parser.add_argument('--offline-news',action='store_true'); parser.add_argument('--port',type=int,default=8786); parser.add_argument('--no-browser',action='store_true'); args=parser.parse_args()
     if args.collect or args.import_xlsx:
         new_run_log(); target=date.fromisoformat(args.date) if args.date else None
         min_n=args.min_n if args.min_n is not None else (10 if args.collect and args.limit else 30)
         try:
             log(f'Factors v{engine.VERSION} | CLI | min_n={min_n} | log={STATE["log_file"]}')
             if args.import_xlsx: original,meta=engine.load_excel(args.import_xlsx,target)
-            else: original,meta=engine.collect(target,args.limit,args.delay,log,workers=args.workers,historical_financials=args.historical_financials)
+            else: original,meta=engine.collect(target,args.limit,args.delay,log,workers=args.workers,historical_financials=args.historical_financials,universe_scope=args.universe)
             if 'Change' not in original or original['Change'].notna().sum()==0: raise RuntimeError('No usable target-session price data.')
             print(json.dumps(engine.run_reports(original,meta,args.trim/100,min_n,not args.offline_news,log),ensure_ascii=False,indent=2)); return
         except Exception as exc:

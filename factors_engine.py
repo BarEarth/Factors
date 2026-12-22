@@ -29,7 +29,7 @@ from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
-VERSION = '0.2.2'
+VERSION = '0.2.3'
 ROOT = Path(__file__).resolve().parent
 RESULTS = ROOT / 'results'
 CACHE = ROOT / 'cache'
@@ -40,6 +40,12 @@ FACTORS = [c for c in COLUMNS[6:] if c != 'Change']
 PERCENT = {'Change','Perf Week','Perf Month','Perf Quart','Perf Half','Perf Year','Perf YTD','ROE','ROI','Gross Margin','Oper Margin','Profit Margin','Dividend Yield'}
 BIG = {'Market Cap','Volume','Revenue','Net Income','FCF','Shares Outstanding'}
 SOURCE_URLS = ['https://www.nasdaqtrader.com/dynamic/SymDir/nasdaqlisted.txt','https://www.nasdaqtrader.com/dynamic/SymDir/otherlisted.txt']
+UNIVERSE_LABELS = {'all':'미국 상장 보통주 전체','sp500':'S&P 500','nasdaq100':'Nasdaq 100','nasdaq':'NASDAQ 거래소 전체','russell2000':'Russell 2000'}
+INDEX_HOLDINGS = {
+    'sp500':('IVV','https://www.ishares.com/us/products/239726/ishares-core-s-p-500-etf/latest-holdings.csv',450,550),
+    'nasdaq100':('IQQ','https://www.ishares.com/us/products/351653/ishares-nasdaq-100-etf/latest-holdings.csv',90,110),
+    'russell2000':('IWM','https://www.ishares.com/us/products/239710/ishares-russell-2000-etf/latest-holdings.csv',1500,2200),
+}
 INDEXES = {'Dow Jones':'^DJI','S&P 500':'^GSPC','Nasdaq Composite':'^IXIC','Russell 2000':'^RUT'}
 INFO_KEYS = {'ROE':'returnOnEquity','ROI':'returnOnAssets','Gross Margin':'grossMargins','Oper Margin':'operatingMargins','Profit Margin':'profitMargins','EPS':'trailingEps','PEG':'trailingPegRatio','P/B':'priceToBook','Debt/Equity':'debtToEquity','Current Ratio':'currentRatio','Revenue':'totalRevenue','Net Income':'netIncomeToCommon','Beta':'beta','FCF':'freeCashflow','Shares Outstanding':'sharesOutstanding'}
 PRICE_FIELDS = ['Price','Change','Volume','Perf Week','Perf Month','Perf Quart','Perf Half','Perf Year','Perf YTD','52W High','52W Low','Dividend Yield','price_ok','Price fetched at','Price source']
@@ -77,7 +83,7 @@ def read_json(path,default=None):
 def http_get(url,params=None):
     r=requests.get(url,params=params,headers={'User-Agent':'Factors/0.1 US equity research (personal use)'},timeout=(10,25)); r.raise_for_status(); return r
 
-def refresh_universe(log=print):
+def refresh_universe(log=print,cache_path=None):
     rows={}; counts={}; timestamps={}
     for src in SOURCE_URLS:
         raw=http_get(src).text
@@ -103,8 +109,72 @@ def refresh_universe(log=print):
         log(f'Listing: {src.split("/")[-1]} / {count:,} eligible')
     if len(rows)<1000: raise RuntimeError(f'Listing count {len(rows)} is implausible; refusing partial refresh.')
     payload={'retrieved_at':now_iso(),'sources':timestamps,'counts':counts,'rows':sorted(rows.values(),key=lambda x:x['Ticker'])}
-    atomic_json(CACHE/'latest_universe.json',payload)
+    atomic_json(cache_path if cache_path is not None else CACHE/'latest_universe.json',payload)
     return payload
+
+def validate_universe_scope(scope):
+    if not isinstance(scope,str) or scope not in UNIVERSE_LABELS:
+        raise ValueError('Unknown collection universe. Choose '+', '.join(UNIVERSE_LABELS))
+    return scope
+
+def universe_root(scope):
+    return CACHE if validate_universe_scope(scope)=='all' else CACHE/'universe_scopes'/scope
+
+def symbol_key(symbol):
+    value=re.sub(r'[.\s-]+','-',str(symbol).strip().upper())
+    return value if re.fullmatch(r'[A-Z0-9]+(?:-[A-Z0-9]+)?',value) else None
+
+def parse_index_holdings(raw,minimum,maximum):
+    """Read the fund's published share holdings; never treat cash or derivatives as constituents."""
+    records=list(csv.reader(io.StringIO(raw.lstrip('\ufeff'))))
+    as_of=None; header=None; members=set()
+    for record in records:
+        if len(record)>1 and record[0].strip().lower()=='fund holdings as of':
+            try: as_of=datetime.strptime(record[1].strip(),'%b %d, %Y').date().isoformat()
+            except ValueError: raise RuntimeError('Unrecognized fund holdings as-of date')
+        if 'Ticker' in record and 'Asset Class' in record:
+            header=record; continue
+        if header is None or len(record)!=len(header): continue
+        row=dict(zip(header,record))
+        if row['Asset Class'].strip().lower()!='equity': continue
+        ticker=symbol_key(row['Ticker'])
+        if ticker: members.add(ticker)
+    if header is None or not as_of or not minimum<=len(members)<=maximum:
+        raise RuntimeError(f'Invalid or incomplete index holdings: {len(members)} equity symbols, date={as_of}')
+    return members,as_of
+
+def refresh_scoped_universe(scope,log=print,refresh=True):
+    """Independent scope snapshot; on a failed refresh use only a previously validated same-scope list."""
+    if validate_universe_scope(scope)=='all':
+        return refresh_universe(log) if refresh else read_json(CACHE/'latest_universe.json')
+    root=universe_root(scope); latest=root/'latest_universe.json'
+    if not refresh: return read_json(latest)
+    try:
+        base=refresh_universe(log,cache_path=root/'listing_universe.json')
+        if scope=='nasdaq':
+            rows=[r for r in base['rows'] if r['Exchange']=='NASDAQ']
+            if len(rows)<1000: raise RuntimeError('NASDAQ listing count is implausible')
+            info={'membership_source':SOURCE_URLS[0],'membership_kind':'exchange listings','membership_as_of':None,'membership_raw_count':len(rows),'membership_matched_count':len(rows),'membership_unmatched':[],'membership_note':'NASDAQ 거래소 상장 보통주 목록이며 Nasdaq 100 또는 종합지수 공식 구성종목과 다릅니다.'}
+        else:
+            fund,url,minimum,maximum=INDEX_HOLDINGS[scope]
+            members,as_of=parse_index_holdings(http_get(url).text,minimum,maximum)
+            rows=[]; matched=set()
+            for r in base['rows']:
+                keys={symbol_key(r['Ticker']),symbol_key(r['Yahoo Symbol'])}&members
+                if keys: rows.append(r); matched.update(keys)
+            if len(matched)<max(minimum,math.ceil(.90*len(members))):
+                raise RuntimeError(f'Insufficient listed symbol matches: {len(matched)}/{len(members)}')
+            info={'membership_source':f'iShares {fund} equity holdings CSV: {url}','membership_kind':'index-tracking ETF holdings proxy','membership_as_of':as_of,'membership_raw_count':len(members),'membership_matched_count':len(rows),'membership_unmatched':sorted(members-matched),'membership_note':f'{fund} ETF 주식 보유종목을 지수 구성종목의 대용으로 사용하고 미국 상장 목록과 대조했습니다. 공식 지수와 종목 수·편입 시점이 다를 수 있습니다.'}
+        payload=dict(base,rows=rows,retrieved_at=now_iso(),universe_scope=scope,**info)
+        atomic_json(latest,payload)
+        log(f'{UNIVERSE_LABELS[scope]}: matched {len(rows):,}/{info["membership_raw_count"]:,}; holdings as-of {info["membership_as_of"] or base["retrieved_at"]}')
+        if info['membership_unmatched']: log('Unmatched holdings: '+', '.join(info['membership_unmatched']))
+        return payload
+    except Exception as exc:
+        prior=read_json(latest)
+        if not prior or prior.get('universe_scope')!=scope: raise RuntimeError(f'{UNIVERSE_LABELS[scope]} membership refresh failed; no validated scope cache: {exc}') from exc
+        log(f'WARNING: {UNIVERSE_LABELS[scope]} refresh failed ({exc}); using same-scope snapshot from {prior["retrieved_at"]}')
+        return dict(prior,membership_note=prior['membership_note']+' 최신 목록 갱신 실패로 이전에 검증한 목록을 사용합니다.',membership_cached=True)
 
 def history(symbol,start,end):
     h=yf.Ticker(symbol).history(start=str(start),end=str(end),interval='1d',auto_adjust=False,actions=True,prepost=False,timeout=18,raise_errors=True)
@@ -213,23 +283,24 @@ def read_checkpoint(path,log=print):
                 except (ValueError,KeyError,TypeError): log('Skipped incomplete checkpoint record')
     return states
 
-def collect(target=None,limit=0,delay=1.0,log=print,progress=lambda *a:None,stop=lambda:False,refresh=True,workers=1,historical_financials='latest'):
+def collect(target=None,limit=0,delay=1.0,log=print,progress=lambda *a:None,stop=lambda:False,refresh=True,workers=1,historical_financials='latest',universe_scope='all'):
     select_universe([],limit)
+    scope_root=universe_root(universe_scope)
     if isinstance(workers,bool) or not isinstance(workers,int) or not 1<=workers<=4: raise ValueError('Workers must be 1–4.')
     if historical_financials not in ('latest','archived'): raise ValueError('Historical financials mode must be latest or archived.')
     started=time.monotonic()
     if not math.isfinite(float(delay)) or float(delay)<.2: raise ValueError('Request delay must be at least 0.2 seconds.')
-    log(f'Collection request: {"ALL" if limit==0 else limit} | delay={float(delay):g}s | date={target or "latest completed US session"}')
+    log(f'Collection request: {UNIVERSE_LABELS[universe_scope]} | {"ALL" if limit==0 else limit} | delay={float(delay):g}s | date={target or "latest completed US session"}')
     requested=target
     actual=latest_session()
     target=resolve_collection_session(requested,actual,datetime.now(KST).date(),log)
     log(f'Confirmed trading session: {target}')
     historical=target<actual
     hybrid=historical and historical_financials=='latest'
-    archived_session=CACHE/target.isoformat()
-    price_session=CACHE/'historical_prices'/target.isoformat()
+    archived_session=scope_root/target.isoformat()
+    price_session=scope_root/'historical_prices'/target.isoformat()
     # Historical reconstructions never overwrite or contaminate the original live snapshot.
-    session=(CACHE/'historical_latest'/target.isoformat()/actual.isoformat() if hybrid else price_session) if historical else archived_session
+    session=(scope_root/'historical_latest'/target.isoformat()/actual.isoformat() if hybrid else price_session) if historical else archived_session
     session.mkdir(parents=True,exist_ok=True)
     uvpath=session/'universe.json'
     universe_basis='session snapshot'
@@ -244,24 +315,28 @@ def collect(target=None,limit=0,delay=1.0,log=print,progress=lambda *a:None,stop
                 universe=read_json(price_session/'universe.json')
                 if universe: universe_basis=universe.get('historical_universe_basis','frozen historical reconstruction')
                 else:
-                    universe=read_json(CACHE/'latest_universe.json')
-                    if not universe and refresh: universe=refresh_universe(log)
+                    universe=refresh_scoped_universe(universe_scope,log) if refresh and universe_scope!='all' else read_json(scope_root/'latest_universe.json')
+                    if not universe and refresh: universe=refresh_scoped_universe(universe_scope,log)
                     universe_basis='current listing proxy; survivorship bias possible'
             if universe: universe=dict(universe,historical_universe_basis=universe_basis)
-        else: universe=refresh_universe(log) if refresh else read_json(CACHE/'latest_universe.json')
+        else: universe=refresh_scoped_universe(universe_scope,log,refresh)
         if not universe: raise RuntimeError('No listing snapshot')
         atomic_json(uvpath,universe)
     rows=universe['rows']; selected=select_universe(rows,limit)
     total=len(selected); db=session/'checkpoint.jsonl'; states=read_checkpoint(db,log)
     archive=read_checkpoint(archived_session/'checkpoint.jsonl',log) if historical else {}
     historical_price_cache=read_checkpoint(price_session/'checkpoint.jsonl',log) if hybrid else {}
+    if universe_scope!='all' and historical:
+        # Reuse only verified exact-date records from the original all-stock archive, without writing it.
+        archive={**read_checkpoint(CACHE/target.isoformat()/'checkpoint.jsonl',log),**archive}
+        if hybrid: historical_price_cache={**read_checkpoint(CACHE/'historical_prices'/target.isoformat()/'checkpoint.jsonl',log),**historical_price_cache}
     if historical:
         if hybrid:
             log(f'YAHOO LATEST SNAPSHOT MODE: prices={target}; fundamentals=latest query snapshot (latest completed session {actual}). Approximate mixed-date analysis, NOT point-in-time backtest.')
             log(f'Reusable historical prices: {len(historical_price_cache)} records. Current financials are stored separately from historical archives.')
         else: log('HISTORICAL MODE: fetching target-session prices; only exact-session archived fundamentals are used. Current financial snapshots are never backdated.')
         log(f'Historical universe: {universe_basis}; archive records: {len(archive)}')
-    log(f'Universe: {len(rows):,} | selected: {total:,} | requested: {"ALL" if limit==0 else limit} | checkpoint: {db}')
+    log(f'Universe: {UNIVERSE_LABELS[universe_scope]} | {len(rows):,} | selected: {total:,} | requested: {"ALL" if limit==0 else limit} | checkpoint: {db}')
     if limit and total<limit: log('WARNING: requested count exceeds available listing count; using all available rows.')
     if limit: log('Selected tickers: '+', '.join(x['Ticker'] for x in selected))
     # One bounded pool and global request gate; never retry a rate-limited job endlessly.
@@ -381,6 +456,13 @@ def collect(target=None,limit=0,delay=1.0,log=print,progress=lambda *a:None,stop
         else:
             meta['historical_financials']='archived'
             log(f'Historical coverage: price={meta["price_ok"]}/{total}; archived financials={meta["fund_ok"]}/{total}; universe={universe_basis}')
+    meta.update(universe_scope=universe_scope,universe_label=UNIVERSE_LABELS[universe_scope])
+    if universe_scope!='all':
+        meta.update({k:v for k,v in universe.items() if k.startswith('membership_')})
+        if historical and universe_basis!='archived session listing':
+            meta['membership_note']=meta.get('membership_note','')+' 과거 기준일의 실제 편입 목록을 복원한 것이 아니므로 생존편향이 발생할 수 있습니다.'
+        if universe.get('membership_as_of') and universe['membership_as_of']!=str(target):
+            meta['membership_note']=meta.get('membership_note','')+' 보유종목 자료 기준일과 선택 거래일이 다릅니다.'
     meta['key_financial_coverage']={k:sum(number(x.get(k)) is not None for x in output) for k in KEY_FINANCIALS}
     log('Key financial coverage: '+' | '.join(f'{k}={v}/{total}' for k,v in meta['key_financial_coverage'].items()))
     log(f'Collection summary: requested={meta["requested_count"]} | selected={total} | price={meta["price_ok"]}/{total} | fundamentals={meta["fund_ok"]}/{total} | complete={meta["complete"]} | {paused_reason or "finished"}')
@@ -485,6 +567,10 @@ def report_meta(meta):
     if meta.get('key_financial_coverage'):
         warning+='<div class="note">핵심 지표 확보 수: '+esc(' · '.join(f'{k} {v}/{meta["selected_count"]}' for k,v in meta['key_financial_coverage'].items()))+'</div>'
     if meta.get('import_dividend_flagged'): warning+=f'<div class="note warn">배당수익률 100% 초과 {meta["import_dividend_flagged"]:,}건은 가져온 자료에서 분석 제외. 원자료 값은 보존됩니다.</div>'
+    if meta.get('universe_label'):
+        warning+='<div class="note">수집 대상: '+esc(meta['universe_label'])+'</div>'
+    if meta.get('membership_source'):
+        warning+='<div class="note">종목 목록 출처: '+esc(meta['membership_source'])+' · 기준일: '+esc(meta.get('membership_as_of') or meta.get('universe_retrieved_at',''))+' · 대조: '+esc(meta.get('membership_matched_count'))+'/'+esc(meta.get('membership_raw_count'))+'<br>'+esc(meta.get('membership_note',''))+'</div>'
     return '<p class="muted">'+esc(txt)+'</p>'+warning
 
 def corr_report(path,df,meta,clean,raw,trim,min_n):
@@ -583,7 +669,7 @@ def export_workbook(path,df,original,meta,clean,raw):
 
 def explorer_report(path,df,meta):
     rows=json.loads(df.reindex(columns=COLUMNS[1:]).to_json(orient='records',double_precision=15))
-    data=json.dumps({'rows':rows,'columns':COLUMNS[1:],'factors':FACTORS,'percent':sorted(PERCENT),'meta':{'session':meta['session'],'mode':meta['mode'],'complete':bool(meta.get('complete')),'historical_note':meta.get('historical_note',''),'universe_basis':meta.get('universe_basis','')}},ensure_ascii=False,allow_nan=False).replace('<','\\u003c')
+    data=json.dumps({'rows':rows,'columns':COLUMNS[1:],'factors':FACTORS,'percent':sorted(PERCENT),'meta':{'session':meta['session'],'mode':meta['mode'],'complete':bool(meta.get('complete')),'historical_note':meta.get('historical_note',''),'universe_basis':meta.get('universe_basis',''),**{k:v for k,v in meta.items() if k.startswith('membership_') or k in ('universe_label','universe_retrieved_at')}}},ensure_ascii=False,allow_nan=False).replace('<','\\u003c')
     template=(ROOT/'explorer_template.html').read_text(encoding='utf-8')
     path.write_text(template.replace('__FACTORS_DATA__',data),encoding='utf-8')
 
@@ -592,6 +678,7 @@ def run_reports(original,meta,trim=.015,min_n=30,online_news=True,log=print):
     completed=meta.get('collection_completed_at')
     stamp=datetime.fromisoformat(completed).astimezone(KST) if completed else datetime.now(KST)
     run_name=f'{target:%Y%m%d}_{stamp:%H%M%S_%f}'
+    if meta.get('universe_scope') in INDEX_HOLDINGS or meta.get('universe_scope')=='nasdaq': run_name+='_'+meta['universe_scope']
     out=RESULTS/run_name
     out.mkdir(parents=True,exist_ok=False)
     df=prep(original); adf=analytic_frame(df,meta)

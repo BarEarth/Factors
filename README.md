@@ -1,4 +1,4 @@
-# Factors v0.2.2
+# Factors v0.2.3
 
 ## 실행
 
@@ -64,3 +64,12 @@ python factors_test.py
 - CLI: python factors_app.py --collect --date 2026-12-17 --limit 10 --historical-financials latest (엄격 모드: archived)
 
 - PEG는 Yahoo trailingPegRatio가 비어 있으면 pegRatio를 직접 조회하고, 두 항목의 구분을 감사 시트에 표기합니다.
+
+## v0.2.3 수집 대상 선택
+
+- 수집 대상: 미국 상장 보통주 전체, S&P 500 (IVV), Nasdaq 100 (IQQ), 나스닥 거래소 전체 (Nasdaq Trader), Russell 2000 (IWM).
+- 지수별 선택은 iShares의 최신 ETF 주식 보유종목 CSV와 미국 상장목록의 교집합입니다. 공식 지수의 정확한 구성 목록이 아니며, 현금·파생상품·미대조 종목을 제외합니다. 보유종목 기준일, 원천 URL, 대조 수 및 미대조 심볼을 결과 메타데이터에 기록합니다.
+- 과거 거래일: 해당 대상의 당시 저장 목록이 없으면 최신 목록을 대용으로 사용하며 생존편향을 경고합니다. 지수별 목록 갱신 실패 시 검증한 동일 대상 캐시가 있을 때만 사용하고, 없으면 오류를 표시합니다.
+- 종목 수를 별도로 선택할 수 있습니다 (전체 / 10 / 100). 베타, PER, EPS, ROE, ROI(ROA 대용) 등 기존 수집·분석 항목은 그대로 적용합니다.
+- 지수별 체크포인트는 `cache/universe_scopes/<scope>`에, 결과는 `results/YYYYMMDD_HHMMSS_ffffff_<scope>`에 저장합니다. 전체 미국 종목의 기존 경로는 그대로 유지합니다.
+- CLI 예시: `python factors_app.py --collect --universe nasdaq100 --limit 10` (`sp500`, `russell2000`, `nasdaq`, `all`도 가능).

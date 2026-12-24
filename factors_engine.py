@@ -32,7 +32,7 @@ from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
-VERSION = '0.3.0'
+VERSION = '0.3.1'
 ROOT = Path(__file__).resolve().parent
 RESULTS = ROOT / 'results'
 CACHE = ROOT / 'cache'
@@ -52,11 +52,11 @@ INDEX_HOLDINGS = {
 INDEXES = {'Dow Jones':'^DJI','S&P 500':'^GSPC','Nasdaq Composite':'^IXIC','Russell 2000':'^RUT'}
 INFO_KEYS = {'ROE':'returnOnEquity','ROI':'returnOnAssets','Gross Margin':'grossMargins','Oper Margin':'operatingMargins','Profit Margin':'profitMargins','EPS':'trailingEps','PEG':'trailingPegRatio','P/B':'priceToBook','Debt/Equity':'debtToEquity','Current Ratio':'currentRatio','Revenue':'totalRevenue','Net Income':'netIncomeToCommon','Beta':'beta','FCF':'freeCashflow','Shares Outstanding':'sharesOutstanding'}
 PRICE_FIELDS = ['Price','Change','Volume','Perf Week','Perf Month','Perf Quart','Perf Half','Perf Year','Perf YTD','52W High','52W Low','Dividend Yield','price_ok','Price fetched at','Price source']
-PRICE_AUDIT_FIELDS = ['Price history mode','Price history full refresh at','Price history cached at','Price history split detected']
+PRICE_AUDIT_FIELDS = ['Price history mode','Price history full refresh at','Price history cached at','Price history split detected','Quote timestamp','Quote price fields','Quote chain sessions','Yahoo 52W return (provider, decimal)']
 FUND_CACHE_FIELDS = set(INFO_KEYS.values())|{'sector','industry','country','currency','financialCurrency','marketCap','trailingPE','forwardPE','forwardEps','bookValue','pegRatio','quoteType','shortName','longName'}
 FAST_HISTORY_COLUMNS = ['Open','High','Low','Close','Volume','Dividends','Stock Splits','Capital Gains']
 KEY_FINANCIALS = ['Beta','P/E','EPS','ROE','ROI','P/B','Market Cap','Revenue','Net Income','FCF','Forward P/E','PEG']
-DEFINITIONS = {'Price':'Completed regular-session close (USD), Yahoo split-adjusted price series, no dividend adjustment','Change':'Target session close / previous trading session close - 1','Volume':'Target-session volume, shares','Perf Week':'Latest close / close 5 prior trading sessions - 1','Perf Month':'21 prior sessions','Perf Quart':'63 prior sessions','Perf Half':'126 prior sessions','Perf Year':'252 prior sessions','Perf YTD':'Latest close / last close of previous calendar year - 1','ROI':'ROA proxy (Yahoo returnOnAssets), not ROIC; explicitly labeled proxy','ROE':'Yahoo returnOnEquity, decimal','Beta':'Yahoo reported beta (provider definition); no substitute estimation','Dividend Yield':'Trailing 365-day cash distributions per share / target close, decimal; zero only if history contains dividend field and complete 365-day coverage','Market Cap':'Target close × provider current shares outstanding; fallback Yahoo snapshot marketCap; timing approximation','P/E':'Target close / positive trailing EPS; if EPS unavailable, positive Yahoo trailingPE snapshot fallback (audit records basis)','Forward P/E':'Target close / positive forward EPS; if unavailable, positive Yahoo forwardPE snapshot fallback','P/B':'Target close / positive current book value per share when available; else Yahoo priceToBook','PEG':'Yahoo trailingPegRatio; fallback pegRatio (provider methodology), latest snapshot; audit records field','Debt/Equity':'Yahoo reported percentage points, e.g. 49.73 = 49.73%','52W High':'Highest daily High in last 365 calendar days','52W Low':'Lowest daily Low in last 365 calendar days','Revenue':'Latest vendor trailing revenue, USD if financial currency USD','Net Income':'Latest vendor net income to common, USD if financial currency USD','FCF':'Latest vendor free cash flow, USD if financial currency USD','Shares Outstanding':'Current vendor snapshot, shares; timing approximation'}
+DEFINITIONS = {'Price':'Completed regular-session close (USD), Yahoo split-adjusted price series, no dividend adjustment','Change':'Target session close / previous trading session close - 1','Volume':'Target-session volume, shares; bulk mode Yahoo regularMarketVolume (may differ from finalized daily-bar volume)','Perf Week':'Latest close / close 5 prior trading sessions - 1','Perf Month':'21 prior sessions','Perf Quart':'63 prior sessions','Perf Half':'126 prior sessions','Perf Year':'252 prior sessions','Perf YTD':'Latest close / last close of previous calendar year - 1','ROI':'ROA proxy (Yahoo returnOnAssets), not ROIC; explicitly labeled proxy','ROE':'Yahoo returnOnEquity, decimal','Beta':'Yahoo reported beta (provider definition); no substitute estimation','Dividend Yield':'Verified history: trailing 365-day cash distributions / target close; bulk direct: Yahoo trailingAnnualDividendRate / target close, provider definition (may differ). Zero only with explicit source value or complete history.','Market Cap':'Target close × provider current shares outstanding; fallback Yahoo snapshot marketCap; timing approximation','P/E':'Target close / positive trailing EPS; if EPS unavailable, positive Yahoo trailingPE snapshot fallback (audit records basis)','Forward P/E':'Target close / positive forward EPS; if unavailable, positive Yahoo forwardPE snapshot fallback','P/B':'Target close / positive current book value per share when available; else Yahoo priceToBook','PEG':'Yahoo trailingPegRatio; fallback pegRatio (provider methodology), latest snapshot; audit records field','Debt/Equity':'Yahoo reported percentage points, e.g. 49.73 = 49.73%','52W High':'Verified: highest daily High in last 365 calendar days; bulk: Yahoo fiftyTwoWeekHigh','52W Low':'Verified: lowest daily Low in last 365 calendar days; bulk: Yahoo fiftyTwoWeekLow','Revenue':'Latest vendor trailing revenue, USD if financial currency USD','Net Income':'Latest vendor net income to common, USD if financial currency USD','FCF':'Latest vendor free cash flow, USD if financial currency USD','Shares Outstanding':'Current vendor snapshot, shares; timing approximation'}
 
 def now_iso(): return datetime.now(timezone.utc).isoformat(timespec='seconds')
 def esc(v): return html.escape(str(v if v is not None else ''), quote=True)
@@ -188,7 +188,7 @@ def history(symbol,start,end):
     h=h.copy(); h.index=pd.Index([x.date() for x in h.index]); h=h[~h.index.duplicated(keep='last')].sort_index(); return h
 
 def validate_collection_mode(mode,days):
-    if mode not in ('fast','fresh'): raise ValueError('Collection mode must be fast or fresh.')
+    if mode not in ('bulk','fast','fresh'): raise ValueError('Collection mode must be bulk, fast or fresh.')
     if isinstance(days,bool) or not isinstance(days,int) or not 1<=days<=14: raise ValueError('Financial cache days must be 1–14.')
 
 def fast_path(symbol,kind):
@@ -293,6 +293,106 @@ def cached_price_history(symbol,target,request,log=print):
     close_history(h,target)  # Never cache a partial/non-target series as a valid current session.
     fetched_at=now_iso(); fast_write(symbol,'prices',dict(encode_history(h),full_refresh_at=full_at,fetched_at=fetched_at,split_detected=split),log)
     return h,{'Price history mode':mode,'Price history full refresh at':full_at,'Price history cached at':fetched_at,'Price history split detected':split}
+
+
+BULK_PAGE_SIZE = 250
+BULK_MAX_PAGES = 40
+BULK_EXCHANGES = ['NMS','NGM','NCM','NYQ','ASE','PCX','BTS']
+BULK_STATES = {'CLOSED','POST','POSTPOST','PRE','PREPRE'}
+
+
+def bulk_quotes(wanted,request,log=print):
+    """Yahoo's supported screener pages; no paid credentials, scraping loop or rate-limit bypass."""
+    if not wanted: return {},0
+    query=yf.EquityQuery('is-in',['exchange',*BULK_EXCHANGES]); found={}; seen=set(); pages=0
+    for offset in range(0,BULK_PAGE_SIZE*BULK_MAX_PAGES,BULK_PAGE_SIZE):
+        page=request(lambda:yf.screen(query,offset=offset,size=BULK_PAGE_SIZE,sortField='ticker',sortAsc=True)); pages+=1
+        if not isinstance(page,dict) or not isinstance(page.get('quotes'),list): raise RuntimeError('Invalid Yahoo screener page')
+        quotes=page['quotes']; before=len(seen)
+        for q in quotes:
+            if not isinstance(q,dict): continue
+            symbol=q.get('symbol')
+            if isinstance(symbol,str):
+                seen.add(symbol)
+                if symbol in wanted and symbol not in found: found[symbol]=q
+        log(f'Bulk quote page {pages}: matched {len(found)}/{len(wanted)} cached symbols')
+        if wanted.issubset(found) or not quotes or len(seen)==before: break
+        total=number(page.get('total'))
+        if total is not None and offset+len(quotes)>=total: break
+        if len(quotes)<BULK_PAGE_SIZE: break
+    return found,pages
+
+
+def valid_bulk_quote(q,symbol,target):
+    if not isinstance(q,dict) or q.get('symbol')!=symbol or q.get('quoteType')!='EQUITY' or q.get('currency')!='USD' or q.get('marketState') not in BULK_STATES: return None
+    stamp=number(q.get('regularMarketTime'))
+    try: dt=datetime.fromtimestamp(stamp,timezone.utc).astimezone(NY)
+    except (ValueError,TypeError,OverflowError,OSError): return None
+    if dt.date()!=target: return None
+    vals={k:number(q.get(k)) for k in ('regularMarketPrice','regularMarketPreviousClose','regularMarketVolume','fiftyTwoWeekHigh','fiftyTwoWeekLow','trailingAnnualDividendRate')}
+    if any(v is None for v in vals.values()): return None
+    close=vals['regularMarketPrice']; prev=vals['regularMarketPreviousClose']; hi=vals['fiftyTwoWeekHigh']; lo=vals['fiftyTwoWeekLow']; dividend=vals['trailingAnnualDividendRate']
+    if min(close,prev,hi,lo)<=0 or vals['regularMarketVolume']<=0 or dividend<0 or lo>hi or not lo*.99999<=close<=hi*1.00001: return None
+    # If supplied, check the vendor's daily change is consistent with the current regular-session prices.
+    pc=number(q.get('regularMarketChangePercent'))
+    if pc is not None and not math.isclose(pc,(close/prev-1)*100,rel_tol=.002,abs_tol=.02): return None
+    for a in q.get('corporateActions') or []:
+        if not isinstance(a,dict): return None
+        if 'split' in (str(a.get('header',''))+' '+str(a.get('meta',{}))).lower(): return None
+    return dict(vals,timestamp=dt.isoformat())
+
+
+def quote_price_snapshot(symbol,q,target,session_dates,log=print):
+    """Return direct Yahoo price fields plus trading-session returns from a verified base.
+
+    Quote closes remain separate from the historical OHLC/actions cache. No fabricated
+    dividend event, high/low or split record is written to that cache.
+    """
+    quote=valid_bulk_quote(q,symbol,target)
+    if quote is None: return None
+    base=fast_read(symbol,'prices'); h=decode_history(base) if base else None
+    if h is None: return None
+    age=elapsed_days(base.get('full_refresh_at'))
+    if age is None or not 0<=age<14: return None
+    closes=pd.to_numeric(h['Close'],errors='coerce').dropna(); closes=closes[closes>0]
+    if closes.empty: return None
+    last=closes.index[-1]
+    if last>=target or last not in session_dates or target not in session_dates: return None
+    expected=[d for d in session_dates if last<d<=target]
+    # Periodic history reconciliation, staggered across symbols (3–5 quote sessions).
+    max_chain=3+int(hashlib.sha256(symbol.encode()).hexdigest()[:8],16)%3
+    if not expected or len(expected)>max_chain: return None
+    chain=fast_read(symbol,'quote_closes_v031') or {}
+    records=chain.get('records',[]) if chain.get('base_fetched_at')==base.get('fetched_at') and chain.get('base_session')==str(last) else []
+    if not isinstance(records,list): return None
+    previous=float(closes.iloc[-1]); appended=[]
+    # Use only contiguous, validated previous snapshot closes. Never fill missing sessions.
+    prior_dates=expected[:-1]
+    for i,d in enumerate(prior_dates):
+        if i>=len(records) or not isinstance(records[i],dict): return None
+        rec=records[i]; c=number(rec.get('close')); prev=number(rec.get('previous_close'))
+        if rec.get('date')!=str(d) or c is None or c<=0 or prev is None or not math.isclose(previous,prev,rel_tol=1e-5,abs_tol=1e-5): return None
+        appended.append((d,c)); previous=c
+    current=quote['regularMarketPrice']; prev=quote['regularMarketPreviousClose']
+    if not math.isclose(previous,prev,rel_tol=1e-5,abs_tol=1e-5): return None
+    appended.append((target,current)); closes=pd.concat([closes,pd.Series(dict(appended),dtype=float)]).sort_index()
+    if not closes.index.is_unique: return None
+    # Keep the original trading-day return definitions (not Yahoo's calendar 52W change).
+    values={'Price':current,'Change':current/previous-1,'Volume':quote['regularMarketVolume'],
+            '52W High':quote['fiftyTwoWeekHigh'],'52W Low':quote['fiftyTwoWeekLow'],
+            'Dividend Yield':quote['trailingAnnualDividendRate']/current}
+    for name,offset in [('Perf Week',5),('Perf Month',21),('Perf Quart',63),('Perf Half',126),('Perf Year',252)]:
+        values[name]=float(current/closes.iloc[-offset-1]-1) if len(closes)>offset else None
+    old=closes.loc[closes.index<date(target.year,1,1)]; values['Perf YTD']=float(current/old.iloc[-1]-1) if len(old) else None
+    # Persist only closes and previous-close validation, not the provider's dividend estimate as an event.
+    fast_write(symbol,'quote_closes_v031',{'base_fetched_at':base['fetched_at'],'base_session':str(last),'records':records[:len(prior_dates)]+[{'date':str(target),'close':current,'previous_close':prev,'timestamp':quote['timestamp']}]},log)
+    yr=number(q.get('fiftyTwoWeekChangePercent'))
+    values.update({'price_ok':True,'Price fetched at':now_iso(),'Price source':'Yahoo Finance bulk regular-session quote + cached adjusted closes',
+        'Price history mode':'bulk quote + cached closes','Price history full refresh at':base['full_refresh_at'],'Price history cached at':base['fetched_at'],
+        'Quote timestamp':quote['timestamp'],'Quote chain sessions':len(expected),'Quote price fields':'Price, Change, Volume, 52W High/Low, Dividend Yield (Yahoo trailingAnnualDividendRate / close); period returns calculated from cached closes',
+        'Yahoo 52W return (provider, decimal)':yr/100 if yr is not None else None})
+    return values
+
 
 def latest_session():
     now=datetime.now(NY); today=now.date(); h=history('SPY',today-timedelta(days=15),today+timedelta(days=1))
@@ -411,12 +511,13 @@ def collect(target=None,limit=0,delay=1.0,log=print,progress=lambda *a:None,stop
     log(f'Confirmed trading session: {target}')
     historical=target<actual
     hybrid=historical and historical_financials=='latest'
-    fast=collection_mode=='fast' and not historical
-    log(f'Collection mode: {"fast (price + financial caches)" if fast else "fresh / historical policy"} | financial cache max {financial_cache_days} calendar days; historical policies unchanged')
+    bulk=collection_mode=='bulk' and not historical
+    fast=collection_mode in ('bulk','fast') and not historical
+    log(f'Collection mode: {"bulk (Yahoo screener + cached closes)" if bulk else "fast (price + financial caches)" if fast else "fresh / historical policy"} | financial cache max {financial_cache_days} calendar days; historical policies unchanged')
     archived_session=scope_root/target.isoformat()
     price_session=scope_root/'historical_prices'/target.isoformat()
     # Historical reconstructions never overwrite or contaminate the original live snapshot.
-    session=(scope_root/'historical_latest'/target.isoformat()/actual.isoformat() if hybrid else price_session) if historical else archived_session
+    session=(scope_root/'historical_latest'/target.isoformat()/actual.isoformat() if hybrid else price_session) if historical else (scope_root/'bulk_live_v031'/target.isoformat() if bulk else archived_session)
     session.mkdir(parents=True,exist_ok=True)
     uvpath=session/'universe.json'
     universe_basis='session snapshot'
@@ -425,7 +526,7 @@ def collect(target=None,limit=0,delay=1.0,log=print,progress=lambda *a:None,stop
         universe_basis=universe.get('historical_universe_basis','frozen historical reconstruction' if historical else 'session snapshot')
     else:
         if historical:
-            universe=read_json(archived_session/'universe.json')
+            universe=read_json(archived_session/'universe.json') or read_json(scope_root/'bulk_live_v031'/target.isoformat()/'universe.json')
             if universe: universe_basis='archived session listing'
             else:
                 universe=read_json(price_session/'universe.json')
@@ -435,13 +536,22 @@ def collect(target=None,limit=0,delay=1.0,log=print,progress=lambda *a:None,stop
                     if not universe and refresh: universe=refresh_scoped_universe(universe_scope,log)
                     universe_basis='current listing proxy; survivorship bias possible'
             if universe: universe=dict(universe,historical_universe_basis=universe_basis)
-        else: universe=refresh_scoped_universe(universe_scope,log,refresh)
+        else: universe=(read_json(archived_session/'universe.json') if bulk else None) or refresh_scoped_universe(universe_scope,log,refresh)
         if not universe: raise RuntimeError('No listing snapshot')
         atomic_json(uvpath,universe)
     rows=universe['rows']; selected=select_universe(rows,limit)
     total=len(selected); db=session/'checkpoint.jsonl'; states=read_checkpoint(db,log)
     archive=read_checkpoint(archived_session/'checkpoint.jsonl',log) if historical else {}
     historical_price_cache=read_checkpoint(price_session/'checkpoint.jsonl',log) if hybrid else {}
+    if historical:
+        # Bulk runs may have used verified individual history for some symbols. Only
+        # those exact-bar records are eligible for strict historical archives.
+        verified_bulk={}
+        roots=[scope_root] if universe_scope=='all' else [CACHE,scope_root]
+        for root in roots:
+            for ticker,row in read_checkpoint(root/'bulk_live_v031'/target.isoformat()/'checkpoint.jsonl',log).items():
+                if row.get('Target Date')==str(target) and row.get('price_ok') and row.get('Price history mode')!='bulk quote + cached closes': verified_bulk[ticker]=row
+        archive={**verified_bulk,**archive}
     if universe_scope!='all' and historical:
         # Reuse only verified exact-date records from the original all-stock archive, without writing it.
         archive={**read_checkpoint(CACHE/target.isoformat()/'checkpoint.jsonl',log),**archive}
@@ -450,12 +560,15 @@ def collect(target=None,limit=0,delay=1.0,log=print,progress=lambda *a:None,stop
     if fast:
         # Read other universes' SAME-session snapshots, never their historical-latest reconstructions.
         for other in UNIVERSE_LABELS:
-            if other==universe_scope: continue
-            for ticker,candidate in read_checkpoint(universe_root(other)/target.isoformat()/'checkpoint.jsonl',log).items():
-                if candidate.get('Target Date')!=str(target) or not candidate.get('price_ok'): continue
-                previous=shared.get(ticker,{})
-                rank=lambda x:(bool(x.get('fund_ok')),not bool(x.get('Fundamental reused')),x.get('Fundamental fetched at') or '')
-                if not previous or rank(candidate)>rank(previous): shared[ticker]=candidate
+            root=universe_root(other); paths=[]
+            if other!=universe_scope or bulk: paths.append(root/target.isoformat()/'checkpoint.jsonl')
+            if bulk and other!=universe_scope: paths.append(root/'bulk_live_v031'/target.isoformat()/'checkpoint.jsonl')
+            for path in paths:
+                for ticker,candidate in read_checkpoint(path,log).items():
+                    if candidate.get('Target Date')!=str(target) or not candidate.get('price_ok'): continue
+                    previous=shared.get(ticker,{})
+                    rank=lambda x:(x.get('Price history mode')!='bulk quote + cached closes',bool(x.get('fund_ok')),not bool(x.get('Fundamental reused')),x.get('Fundamental fetched at') or '')
+                    if not previous or rank(candidate)>rank(previous): shared[ticker]=candidate
         log(f'Same-session cross-universe cache: {len(shared):,} available price records')
     if historical:
         if hybrid:
@@ -491,6 +604,23 @@ def collect(target=None,limit=0,delay=1.0,log=print,progress=lambda *a:None,stop
                 if paused(): raise Paused()
                 time.sleep(min(.1,max(0,until-time.monotonic())))
             return request_once(fn)
+    quote_map={}; quote_pages=0; session_dates=[]; quote_candidates=set()
+    if bulk:
+        quote_candidates={r['Yahoo Symbol'] for r in selected if not states.get(r['Ticker'],{}).get('price_ok') and not shared.get(r['Ticker'],{}).get('price_ok') and fast_path(r['Yahoo Symbol'],'prices').is_file()}
+        if quote_candidates:
+            try:
+                # One calendar request establishes the preceding market sessions. No guessed weekdays.
+                hs=request_once(lambda:history('SPY',target-timedelta(days=25),target+timedelta(days=1)))
+                session_dates=sorted(set(d for d in hs.index if d<=target))
+                if not session_dates or session_dates[-1]!=target: raise RuntimeError('Bulk quote calendar unavailable')
+                quote_map,quote_pages=bulk_quotes(quote_candidates,request_once,log)
+                log(f'Yahoo bulk: {quote_pages} pages, {len(quote_map)}/{len(quote_candidates)} cached-symbol quotes; invalid or missing quotes fall back to history')
+            except Paused:
+                paused_reason='User paused'; halt.set()
+            except Exception as exc:
+                log('Bulk quote unavailable; normal history fallback: '+str(exc)[:220]); quote_map={}
+                if rate_error(exc): paused_reason='Yahoo rate limit — checkpoint saved; resume later'; halt.set()
+        else: log('Bulk quote skipped: no prior verified price caches require updating; first run seeds full history.')
     def save(item):
         with state_lock:
             states[item['Ticker']]=dict(item)
@@ -544,14 +674,18 @@ def collect(target=None,limit=0,delay=1.0,log=print,progress=lambda *a:None,stop
                     if candidate.get('Target Date')==str(target) and candidate.get('Yahoo Symbol')==listing['Yahoo Symbol'] and candidate.get('price_ok'):
                         item.update({k:candidate[k] for k in PRICE_FIELDS if k in candidate}); item['Price cache reused']=True; save(item); break
             if not item.get('price_ok'):
-                if fast:
-                    h,audit=cached_price_history(listing['Yahoo Symbol'],target,request,log); item.update(audit)
+                symbol=listing['Yahoo Symbol']; direct=quote_price_snapshot(symbol,quote_map[symbol],target,session_dates,log) if bulk and symbol in quote_map else None
+                if direct is not None:
+                    item.update(direct); save(item)
                 else:
-                    h=request(lambda:history(listing['Yahoo Symbol'],target-timedelta(days=410),target+timedelta(days=1)))
-                    if not historical:
-                        close_history(h,target); ts=now_iso(); fast_write(listing['Yahoo Symbol'],'prices',dict(encode_history(h),full_refresh_at=ts,fetched_at=ts,split_detected=False),log)
-                        item.update({'Price history mode':'full (fresh mode)','Price history full refresh at':ts,'Price history cached at':ts})
-                item.update(close_history(h,target)); item['price_ok']=True; item['Price fetched at']=item.get('Price history cached at') or now_iso(); item['Price source']='Yahoo Finance'; save(item)
+                    if fast:
+                        h,audit=cached_price_history(symbol,target,request,log); item.update(audit)
+                    else:
+                        h=request(lambda:history(symbol,target-timedelta(days=410),target+timedelta(days=1)))
+                        if not historical:
+                            close_history(h,target); ts=now_iso(); fast_write(symbol,'prices',dict(encode_history(h),full_refresh_at=ts,fetched_at=ts,split_detected=False),log)
+                            item.update({'Price history mode':'full (fresh mode)','Price history full refresh at':ts,'Price history cached at':ts})
+                    item.update(close_history(h,target)); item['price_ok']=True; item['Price fetched at']=item.get('Price history cached at') or now_iso(); item['Price source']='Yahoo Finance'; save(item)
             if historical and not hybrid:
                 item['fund_ok']=False
                 item['Fundamental source']='Unavailable: no exact-session archive'
@@ -628,10 +762,14 @@ def collect(target=None,limit=0,delay=1.0,log=print,progress=lambda *a:None,stop
             meta['historical_financials']='archived'
             log(f'Historical coverage: price={meta["price_ok"]}/{total}; archived financials={meta["fund_ok"]}/{total}; universe={universe_basis}')
     meta.update(universe_scope=universe_scope,universe_label=UNIVERSE_LABELS[universe_scope])
-    meta.update(collection_mode='fast' if fast else 'fresh',financial_cache_max_days=financial_cache_days if fast else 0,
+    meta.update(collection_mode='bulk' if bulk else 'fast' if fast else 'fresh',financial_cache_max_days=financial_cache_days if fast else 0,
                 financial_cached_rows=sum(bool(x.get('Fundamental reused')) for x in output),
                 incremental_price_rows=sum(x.get('Price history mode')=='incremental' for x in output),
                 same_session_shared_rows=sum(bool(x.get('Shared checkpoint reused')) for x in output))
+    if bulk:
+        meta.update(bulk_quote_pages=quote_pages,bulk_quote_candidates=len(quote_candidates),bulk_quote_matches=len(quote_map),bulk_direct_rows=sum(x.get('Price history mode')=='bulk quote + cached closes' for x in output),bulk_history_fallback_rows=sum(bool(x.get('price_ok')) and x.get('Price history mode')!='bulk quote + cached closes' for x in output))
+        meta['bulk_mode_note']='일괄 시세 모드: Yahoo 정규장 종가·거래량·52주 고저·직전 12개월 배당금 제공값을 우선 사용합니다. 기간 수익률은 기존과 동일한 거래일 수로 계산합니다. 52주 고저와 배당금은 공급자 정의로 기존 일봉 산출값과 다를 수 있습니다. 날짜·전일 종가·연속 거래일 검증 실패 시 개별 이력 조회로 자동 보완합니다. 일괄 자료는 별도 체크포인트에 저장되며 3~5일마다 검증 이력을 갱신합니다.'
+        log(f'Bulk summary: {meta["bulk_quote_pages"]} pages | direct rows={meta["bulk_direct_rows"]}/{total} | verified history/checkpoint rows={meta["bulk_history_fallback_rows"]} | provider calls={request_count}')
     if fast:
         meta['fast_mode_note']='고속 모드: 재무 원시값은 최대 '+str(financial_cache_days)+'일 이내 조회본을 재사용하며 일부는 더 일찍 갱신합니다. 시세는 기준일 종가로 갱신하고 PER·시가총액 등은 가능한 경우 해당 종가와 저장 재무값으로 다시 계산합니다. 각 종목의 재무 조회일은 감사 시트에 표시합니다. 실시간 재무 전체 갱신은 새로 조회 모드를 사용하세요.'
         log(f'Fast cache summary: financial reused={meta["financial_cached_rows"]}/{total} | incremental price={meta["incremental_price_rows"]}/{total} | shared same-session={meta["same_session_shared_rows"]}/{total} | provider calls={request_count}')
@@ -749,6 +887,8 @@ def report_meta(meta):
         warning+='<div class="note">수집 대상: '+esc(meta['universe_label'])+'</div>'
     if meta.get('membership_source'):
         warning+='<div class="note">종목 목록 출처: '+esc(meta['membership_source'])+' · 기준일: '+esc(meta.get('membership_as_of') or meta.get('universe_retrieved_at',''))+' · 대조: '+esc(meta.get('membership_matched_count'))+'/'+esc(meta.get('membership_raw_count'))+'<br>'+esc(meta.get('membership_note',''))+'</div>'
+    if meta.get('bulk_mode_note'):
+        warning+='<div class="note warn">'+esc(meta['bulk_mode_note'])+'<br>일괄 페이지 '+esc(meta.get('bulk_quote_pages'))+' · 직접 시세 '+esc(meta.get('bulk_direct_rows'))+' · 개별 이력/기존 기록 '+esc(meta.get('bulk_history_fallback_rows'))+'</div>'
     if meta.get('fast_mode_note'):
         warning+='<div class="note warn">'+esc(meta['fast_mode_note'])+'<br>재무 재사용 '+esc(meta.get('financial_cached_rows'))+' · 증분 시세 '+esc(meta.get('incremental_price_rows'))+' · 지수 간 재사용 '+esc(meta.get('same_session_shared_rows'))+'</div>'
     return '<p class="muted">'+esc(txt)+'</p>'+warning
@@ -849,7 +989,7 @@ def export_workbook(path,df,original,meta,clean,raw):
 
 def explorer_report(path,df,meta):
     rows=json.loads(df.reindex(columns=COLUMNS[1:]).to_json(orient='records',double_precision=15))
-    data=json.dumps({'rows':rows,'columns':COLUMNS[1:],'factors':FACTORS,'percent':sorted(PERCENT),'meta':{'session':meta['session'],'mode':meta['mode'],'complete':bool(meta.get('complete')),'historical_note':meta.get('historical_note',''),'universe_basis':meta.get('universe_basis',''),**{k:v for k,v in meta.items() if k.startswith('membership_') or k in ('universe_label','universe_retrieved_at','fast_mode_note','financial_cached_rows','incremental_price_rows','same_session_shared_rows')}}},ensure_ascii=False,allow_nan=False).replace('<','\\u003c')
+    data=json.dumps({'rows':rows,'columns':COLUMNS[1:],'factors':FACTORS,'percent':sorted(PERCENT),'meta':{'session':meta['session'],'mode':meta['mode'],'complete':bool(meta.get('complete')),'historical_note':meta.get('historical_note',''),'universe_basis':meta.get('universe_basis',''),**{k:v for k,v in meta.items() if k.startswith(('membership_','bulk_')) or k in ('universe_label','universe_retrieved_at','fast_mode_note','financial_cached_rows','incremental_price_rows','same_session_shared_rows')}}},ensure_ascii=False,allow_nan=False).replace('<','\\u003c')
     template=(ROOT/'explorer_template.html').read_text(encoding='utf-8')
     path.write_text(template.replace('__FACTORS_DATA__',data),encoding='utf-8')
 

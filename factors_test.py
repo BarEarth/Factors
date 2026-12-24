@@ -5,7 +5,7 @@ import threading
 import json
 import re
 import unittest
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
@@ -23,6 +23,40 @@ def synthetic(n=150):
 
 
 class Tests(unittest.TestCase):
+    @staticmethod
+    def _quote(symbol,target,close,prev):
+        return {'symbol':symbol,'quoteType':'EQUITY','currency':'USD','marketState':'POSTPOST','regularMarketTime':datetime(target.year,target.month,target.day,16,0,tzinfo=e.NY).timestamp(),'regularMarketPrice':close,'regularMarketPreviousClose':prev,'regularMarketChangePercent':(close/prev-1)*100,'regularMarketVolume':100,'fiftyTwoWeekHigh':200.,'fiftyTwoWeekLow':1.,'trailingAnnualDividendRate':0.,'fiftyTwoWeekChangePercent':10.,'corporateActions':[]}
+    def test_bulk_quote_pages(self):
+        with patch.object(e,'BULK_PAGE_SIZE',2),patch.object(e.yf,'screen',side_effect=[{'quotes':[{'symbol':'AAA'},{'symbol':'OTHER'}],'total':4},{'quotes':[{'symbol':'BBB'},{'symbol':'CCC'}],'total':4}]) as screen:
+            quoted,pages=e.bulk_quotes({'AAA','BBB','CCC'},lambda fn:fn(),lambda s:None)
+            self.assertEqual(set(quoted),{'AAA','BBB','CCC'}); self.assertEqual(pages,2); self.assertEqual([c.kwargs['offset'] for c in screen.call_args_list],[0,2])
+    def test_bulk_validation_chain_and_isolation(self):
+        base_date=date(2026,12,17); target=base_date+timedelta(days=1); third=target+timedelta(days=1)
+        dates=[base_date-timedelta(days=x) for x in range(410,-1,-1)]; close=np.linspace(70.,100.,len(dates)); h=pd.DataFrame({'Close':close,'High':close+1,'Low':close-1,'Volume':100.,'Dividends':0.,'Stock Splits':0.},index=dates)
+        with tempfile.TemporaryDirectory() as tmp,patch.object(e,'CACHE',Path(tmp)):
+            ts=e.now_iso(); e.fast_write('AAA','prices',dict(e.encode_history(h),full_refresh_at=ts,fetched_at=ts,split_detected=False)); path=e.fast_path('AAA','prices'); original=path.read_bytes(); q=self._quote('AAA',target,101.,100.)
+            for bad in [dict(q,marketState='REGULAR'),dict(q,regularMarketTime=0),dict(q,currency='EUR'),dict(q,trailingAnnualDividendRate=None),dict(q,regularMarketPreviousClose=99.),dict(q,corporateActions=[{'header':'Stock Split'}])]:
+                self.assertIsNone(e.quote_price_snapshot('AAA',bad,target,[base_date,target],lambda s:None))
+            result=e.quote_price_snapshot('AAA',q,target,[base_date,target],lambda s:None); self.assertAlmostEqual(result['Perf Week'],101./close[-5]-1); self.assertEqual(result['Dividend Yield'],0.); self.assertEqual(result['52W High'],200.); self.assertEqual(result['Quote chain sessions'],1); self.assertEqual(path.read_bytes(),original)
+            self.assertIsNone(e.quote_price_snapshot('AAA',self._quote('AAA',third,102.,99.),third,[base_date,target,third],lambda s:None))
+            result=e.quote_price_snapshot('AAA',self._quote('AAA',third,102.,101.),third,[base_date,target,third],lambda s:None); self.assertEqual(result['Quote chain sessions'],2); self.assertAlmostEqual(result['Change'],102./101.-1); self.assertEqual(path.read_bytes(),original)
+    def test_bulk_collect_request_reduction_and_fallback(self):
+        first=date(2026,12,17); second=first+timedelta(days=1); symbols=['AAA','BBB','CCC','DDD','EEE']; rows=[{'Ticker':x,'Yahoo Symbol':x,'Company':x,'Exchange':'NASDAQ'} for x in symbols]; listing={'retrieved_at':'test','sources':{},'rows':rows}
+        def hist(symbol,start,end):
+            ds=[start+timedelta(days=i) for i in range((end-start).days)]; vals=[100+(d-first).days*.1 for d in ds]
+            return pd.DataFrame({'Close':vals,'High':np.array(vals)+2,'Low':np.array(vals)-2,'Volume':100.,'Dividends':0.,'Stock Splits':0.},index=ds)
+        class Provider:
+            def get_info(self): return {'beta':1.2,'trailingEps':2.,'sharesOutstanding':100.,'quoteType':'EQUITY'}
+        quotes=[self._quote(x,second,100.1,100.) for x in symbols]
+        quotes[-1]['trailingAnnualDividendRate']=None  # must use exact history for missing dividend data
+        with tempfile.TemporaryDirectory() as tmp,patch.object(e,'CACHE',Path(tmp)),patch.object(e,'latest_session',return_value=first) as session,patch.object(e,'history',side_effect=hist) as hp,patch.object(e.yf,'Ticker',return_value=Provider()) as vendor,patch.object(e.yf,'screen',return_value={'quotes':quotes,'total':5}) as screen:
+            e.atomic_json(Path(tmp)/'latest_universe.json',listing)
+            _,m=e.collect(delay=.2,refresh=False,workers=3,collection_mode='bulk',log=lambda s:None); self.assertEqual(m['provider_calls'],10); self.assertEqual(screen.call_count,0)
+            session.return_value=second; df,m=e.collect(delay=.2,refresh=False,workers=3,collection_mode='bulk',log=lambda s:None)
+            self.assertEqual(m['provider_calls'],3); self.assertEqual(m['bulk_quote_pages'],1); self.assertEqual(m['bulk_direct_rows'],4); self.assertEqual(m['bulk_history_fallback_rows'],1); self.assertEqual(m['fund_ok'],5); self.assertEqual(vendor.call_count,5)
+            for _,row in df.iterrows(): self.assertAlmostEqual(row['P/E'],100.1/2)
+            self.assertTrue((Path(tmp)/'bulk_live_v031'/str(second)/'checkpoint.jsonl').is_file());self.assertFalse((Path(tmp)/str(second)/'checkpoint.jsonl').exists())
+            _,m=e.collect(delay=.2,refresh=False,workers=3,collection_mode='bulk',log=lambda s:None);self.assertEqual(m['provider_calls'],0);self.assertEqual(m['cache_hits'],5)
     def test_fast_incremental_financial_cache_and_cross_scope(self):
         first=date(2026,12,17); second=first+timedelta(days=1); third=second+timedelta(days=1)
         rows=[{'Ticker':'AAPL','Yahoo Symbol':'AAPL','Company':'Apple','Exchange':'NASDAQ'}]
